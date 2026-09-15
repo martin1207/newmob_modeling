@@ -90,6 +90,10 @@ PLOT_VAR_ORDER <- c(
   paste0("\\beta_{\\text{", .id_text(nm), "}}")
 }
 
+# Seuil de dof en dessous duquel l'approximation de Satterthwaite n'est plus
+# fiable (Tipton 2015 ; Bell & McCaffrey 2002 ; Pustejovsky & Tipton 2018, p. 14).
+.DF_SATT_MIN <- 5
+
 # ── SE cluster-robustes CR2 (clubSandwich) au format params_df ────────────────
 # Renvoie un data.frame avec mêmes colonnes que summary()$coefficients
 # (Estimate / Std. Error / df / t value / Pr(>|t|)) mais SE/t/p cluster-robustes
@@ -469,10 +473,11 @@ PLOT_VAR_ORDER <- c(
   lines <- c(
     eq_block,
     "\\begin{table}[h!]\\centering\\small",
-    paste0("\\begin{tabular}{", if (has_rob) "lrrrrrr" else "lrrrr", "}"),
+    paste0("\\begin{tabular}{", if (has_rob) "lrrrrrrr" else "lrrrr", "}"),
     "\\hline\\hline",
     if (has_rob)
-      "Parameter & Value & Std. err. & $t$-stat. & $p$-value & SE$_{\\text{CR2}}$ & $p_{\\text{CR2}}$ \\\\"
+      paste0("Parameter & Value & Std. err. & $t$-stat. & $p$-value & ",
+             "SE$_{\\text{CR2}}$ & df$_{\\text{Satt}}$ & $p_{\\text{CR2}}$ \\\\")
     else
       "Parameter & Value & Std. err. & $t$-stat. & $p$-value \\\\",
     "\\hline"
@@ -490,12 +495,20 @@ PLOT_VAR_ORDER <- c(
     pstr <- if (is.na(pv)) "---" else sprintf("%.4f", pv)
     if (has_rob) {
       rse <- if (nm %in% rownames(robust_df)) robust_df[nm, "Std. Error"] else NA
+      rdf <- if (nm %in% rownames(robust_df) && "df" %in% colnames(robust_df))
+               robust_df[nm, "df"] else NA
       rpv <- if (nm %in% rownames(robust_df)) robust_df[nm, "Pr(>|t|)"]   else NA
       rse_str <- if (is.na(rse)) "---" else sprintf("%.4f", rse)
+      # dof de Satterthwaite. Seuil de 4-5 : en dessous, l'approximation en petit
+      # échantillon ne contrôle plus correctement l'erreur de type I, donc la
+      # p-value n'est pas interprétable (Tipton 2015 ; Bell & McCaffrey 2002 ;
+      # cf. Pustejovsky & Tipton 2018, p. 14). Signalé par un dagger.
+      rdf_str <- if (is.na(rdf)) "---" else
+                 sprintf("%.2f%s", rdf, if (rdf < .DF_SATT_MIN) "$^{\\dagger}$" else "")
       rp_str  <- if (is.na(rpv)) "---" else sprintf("%.4f%s", rpv, .sig_stars(rpv))
       lines <- c(lines,
-        sprintf("%s & %.4f & %.4f & %.3f & %s%s & %s & %s \\\\",
-                .beta_label(nm), est, se, tv, pstr, sig, rse_str, rp_str))
+        sprintf("%s & %.4f & %.4f & %.3f & %s%s & %s & %s & %s \\\\",
+                .beta_label(nm), est, se, tv, pstr, sig, rse_str, rdf_str, rp_str))
     } else {
       lines <- c(lines,
         sprintf("%s & %.4f & %.4f & %.3f & %s%s \\\\",
@@ -508,7 +521,7 @@ PLOT_VAR_ORDER <- c(
     lines <- c(lines, "\\hline")
     for (s in sigmas) {
       val_str <- if (is.na(s$value)) "---" else sprintf("%.4f km/h", s$value)
-      tail_d  <- if (has_rob) "--- & --- & --- & --- & ---" else "--- & --- & ---"
+      tail_d  <- if (has_rob) "--- & --- & --- & --- & --- & ---" else "--- & --- & ---"
       lines <- c(lines, sprintf("%s & %s & %s \\\\", s$label, val_str, tail_d))
     }
   }
@@ -518,7 +531,14 @@ PLOT_VAR_ORDER <- c(
     "\\end{tabular}",
     paste0("\\caption{Estimated parameters of the linear regression",
            " model predicting the speed",
-           if (has_rob) " (model-based SE and cluster-robust CR2 SE, clustered by rider)" else "",
+           if (has_rob) paste0(" (model-based SE and cluster-robust CR2 SE with",
+                               " Satterthwaite degrees of freedom, clustered by rider).",
+                               " $^{\\dagger}$df$_{\\text{Satt}} < 5$: below approximately",
+                               " four or five degrees of freedom the small-sample approximation",
+                               " no longer adequately controls the Type~I error rate",
+                               " \\citep{tipton2015, bellmccaffrey2002}, so the corresponding",
+                               " $p_{\\text{CR2}}$ should not be interpreted in either direction")
+           else "",
            ".}"),
     paste0("\\label{tab:", model_name, "_params}"),
     "\\end{table}"
@@ -859,7 +879,7 @@ run_mixed_linear_panel <- function(df_est, rhs, model_name,
                                    panel_id_col = "rider_id",
                                    method = "ML",
                                    robust = TRUE, cluster_col = "rider_id",
-                                   make_plots = TRUE, verbose = TRUE) {
+                                   make_plots = TRUE, verbose = TRUE, save = TRUE) {
   run_mixed_linear_panel_ar(df_est, rhs, model_name,
                             panel_id_col = panel_id_col,
                             ar_order     = 0,
@@ -867,7 +887,8 @@ run_mixed_linear_panel <- function(df_est, rhs, model_name,
                             make_plots   = make_plots,
                             robust       = robust,
                             cluster_col  = cluster_col,
-                            verbose      = verbose)
+                            verbose      = verbose,
+                            save         = save)
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -885,7 +906,7 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
                                       method       = "ML",
                                       make_plots   = TRUE,
                                       robust = TRUE, cluster_col = "rider_id",
-                                      verbose = TRUE) {
+                                      verbose = TRUE, save = TRUE) {
   use_reml   <- identical(toupper(method), "REML")
   panel_cols <- panel_id_col
   # Groupes de la structure AR : par défaut identiques aux effets aléatoires.
@@ -1062,6 +1083,8 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
     check.names  = FALSE, row.names = rownames(tt)
   )
 
+  robust_df <- if (isTRUE(robust)) .robust_params_df(fit, cluster_col) else NULL
+
   if (isTRUE(verbose)) {
   cat(sprintf("\n%s\n", strrep("=", 72)))
   cat(sprintf("  Mixed panel linear model%s: %s  [method: %s]\n",
@@ -1090,6 +1113,31 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
               ifelse(is.na(lrt_p), "NA", sprintf("%.4f", lrt_p)), sig_str))
   cat(sprintf("%s\n", strrep("=", 72)))
   print(params_df)
+
+  # ── Tests cluster-robustes CR2 + dof de Satterthwaite ───────────────────────
+  # Seuil de 4-5 dof : en dessous, l'approximation en petit échantillon ne
+  # contrôle plus l'erreur de type I, la p-value n'est donc pas interprétable
+  # (Tipton 2015 ; Bell & McCaffrey 2002 ; cf. Pustejovsky & Tipton 2018, p. 14).
+  if (!is.null(robust_df)) {
+    .flag <- robust_df[["df"]] < .DF_SATT_MIN
+    cat(sprintf("\n  [%s] Tests cluster-robustes CR2 (cluster = %s, %s clusters) :\n",
+                model_name, cluster_col, attr(robust_df, "n_clusters")))
+    print(data.frame(
+      `SE_CR2`    = round(robust_df[["Std. Error"]], 4),
+      `df_Satt`   = round(robust_df[["df"]], 2),
+      `t_CR2`     = round(robust_df[["t value"]], 3),
+      `p_CR2`     = signif(robust_df[["Pr(>|t|)"]], 4),
+      ` `         = ifelse(is.na(.flag), "", ifelse(.flag, "<- df < 5", "")),
+      check.names = FALSE, row.names = rownames(robust_df)))
+    if (any(.flag, na.rm = TRUE)) {
+      cat(sprintf(paste0("  ⚠ df de Satterthwaite < %g pour : %s\n",
+                         "    En dessous de ~4-5 dof l'approximation ne contrôle plus l'erreur\n",
+                         "    de type I : ces p-values ne sont interprétables NI comme\n",
+                         "    significatives NI comme non significatives.\n"),
+                  .DF_SATT_MIN,
+                  paste(rownames(robust_df)[which(.flag)], collapse = ", ")))
+    }
+  }
 
   # ── Corrélations entre betas estimés ────────────────────────────────────────
   cor_beta <- cov2cor(as.matrix(vcov(fit)))
@@ -1125,9 +1173,12 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
   )
 
   # ── Sauvegardes (params.csv, params.tex, stats.tex, plots) ──────────────────
+  # save = FALSE : rien n'est écrit sur disque. Utile pour les boucles de
+  # sélection (drop-one, comparaison de structures) qui refittent des dizaines
+  # de modèles dont on ne veut que $metrics.
+  if (isTRUE(save)) {
   out_dir <- .get_out_dir(model_name)
   dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-  robust_df <- if (isTRUE(robust)) .robust_params_df(fit, cluster_col) else NULL
   write.csv(.merge_robust_csv(params_df, robust_df),
             file.path(out_dir, paste0(model_name, "_params.csv")))
 
@@ -1152,6 +1203,7 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
              error = function(e) message(sprintf("[%s] plots marginaux ignorés : %s",
                                                  model_name, conditionMessage(e))))
   }
+  }   # fin du bloc de sauvegarde (save)
 
   invisible(list(fit = fit, params = params_df, metrics = metrics))
 }

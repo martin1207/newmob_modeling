@@ -84,12 +84,12 @@ BRAKE_SPEED_MIN_KMH  = 2.0    # sous ce v(t), on neutralise (bruit GPS)
 # avec h SEUL (+ augmentation warp roll/pitch et bruit h) : h est naturellement
 # robuste au tilt caméra, contrairement à cy/bottom_y.
 DISTANCE_MODEL_PATH = (
-    "/Users/martin.dejaeghere/PhD/NEWMOB-main/model/saved_models/"
+    "/Volumes/My Passport/NEWMOB/model/saved_models/"
     "distance_model_long_h_latest.joblib"
 )
 # Modèle LATÉRAL (décalage latéral du VRU, m).
 LATERAL_MODEL_PATH = (
-    "/Users/martin.dejaeghere/PhD/NEWMOB-main/model/saved_models/"
+    "/Volumes/My Passport/NEWMOB/model/saved_models/"
     "distance_model_lat_nw_latest.joblib"
 )
 # Ordre des features par défaut (cf. .meta.json) ; sera écrasé par la valeur
