@@ -20,6 +20,8 @@ suppressPackageStartupMessages({
 # Utilisée à la fois pour les β et pour les symboles de variables (x̃, 𝟙, x).
 ID_LABELS <- c(
   "z_n_pedestrians"            = "N visible pedestrians < 15m",
+  "z_n_ped_under_15m"         = "N ped < 15m",
+
   "z_n_cyclists"              = "N visible cyclists < 15m",
   "z_n_vru_ped_cyc"           = "N visible pedestrians + cyclists < 15m",
 
@@ -44,12 +46,16 @@ ID_LABELS <- c(
   "experience<0.5"             = "Exp. <6mo",
   "prop_vru_cyclist"            = "Prop. cyclist",
   "prop_vru_pedestrian"         = "Proportion of pedestrians <15m among VRUs",
-  "z_prop_interaction_same_direction" = "Proportion of same-direction encounters",
-  "z_prop_interaction_opposite_direction" = "Proportion of opposite-direction encounters",
-  "z_prop_interaction_crossing"         = "Proportion of crossing encounters",
+  "z_prop_interaction_same_direction" = "\\% same",
+  "z_prop_interaction_opposite_direction" = "\\% opposite",
+  "z_prop_interaction_crossing"         = "\\% crossing",
   "is_afternoon"                        = "Afternoon (ref : Morning)",
   "is_park"                             = "Park (ref : other)",
-  "is_square"                           = "Square (ref : other)"
+  "is_square"                           = "Square (ref : other)",
+  "mb_slope"                            = "$\\bar{slope}$",
+  "mb_pct_opposite"                     = "$\\overline{\\textrm{\\%}}$",
+  "mb_ped"                              = "$\\overline{\\textrm{N ped < 15m}}$",
+  "mb_slope"                            = "$\\overline{\\textrm{slope signed pct}}$"
 )
 
 # ── Ordre d'affichage préféré pour les graphes marginaux ─────────────────────
@@ -73,12 +79,35 @@ PLOT_VAR_ORDER <- c(
   paste0(toupper(substr(clean, 1, 1)), substr(clean, 2, nchar(clean)))
 }
 
+# ══════════════════════════════════════════════════════════════════════════════
+# VITESSE CIBLE DES MODÈLES
+# ══════════════════════════════════════════════════════════════════════════════
+# Les modèles travaillent sur des noms de colonnes CANONIQUES, indépendants de
+# la variante de vitesse utilisée :
+#     speed_t   = vitesse à t      speed_t0 = vitesse initiale du trajet
+#     speed_t1  = vitesse à t+1 s  (= variable dépendante)
+# Ces colonnes sont créées par la cellule « CHOIX DE LA VITESSE » en tête de
+# escooter_linear_speed_R.ipynb, qui y recopie la variante choisie
+# (speed_kmh_kalman_filt* = filtrée causale, ou speed_kmh_kalman_rts* = lissée).
+# Changer de variante ne demande donc AUCUNE modification ici.
+#
+# Le garde `!exists` laisse le notebook surcharger la cible avant le source().
+if (!exists("SPEED_TARGET")) SPEED_TARGET <- "speed_t1"
+
+# Suffixe des dossiers de résultats, pour que deux variantes de vitesse
+# n'écrasent pas mutuellement leurs sorties. Défini par la cellule 0 du
+# notebook (ex. "_filt") ; vide si functions_linear.R est utilisé seul.
+if (!exists("OUT_SUFFIX")) OUT_SUFFIX <- ""
+
 # β LaTeX (sans $) depuis un nom de paramètre R.
 # Interactions A:B → β_{\text{A} × \text{B}} (× hors \text{}).
 .name_to_beta <- function(nm) {
   if (nm == "(Intercept)") return("\\mu")
-  if (nm == "z_speed_kmh_kalman") return("\\theta")
-  if (nm == "z_speed_kmh_kalman_t0") return("\\b_0")
+  if (nm == "z_speed_t")    return("\\theta")
+  if (nm == "speed_t0") return("b_0")
+  if (nm == "speed_t")    return("\\rho")
+
+  if (nm == "z_speed_t0") return("b_0")
 
   if (grepl(":", nm)) {
     parts  <- strsplit(nm, ":")[[1]]
@@ -137,7 +166,7 @@ PLOT_VAR_ORDER <- c(
 
 # ── Utilitaires internes ──────────────────────────────────────────────────────
 .get_out_dir <- function(model_name) {
-  base <- file.path("model_results_linear", model_name)
+  base <- file.path("model_results_linear", paste0(model_name, OUT_SUFFIX))
   if (!dir.exists(base)) return(base)
   i <- 2
   while (dir.exists(paste0(base, "_v", i))) i <- i + 1
@@ -741,7 +770,7 @@ PLOT_VAR_ORDER <- c(
 #   y = rhs + epsilon,  epsilon ~ N(0, sigma²)
 #
 # Arguments
-#   df_est     : data.frame avec au moins speed_kmh_kalman_t1 + les variables de rhs
+#   df_est     : data.frame avec au moins la colonne SPEED_TARGET + les variables de rhs
 #   rhs        : partie droite de la formule, ex. "z_n_pedestrians + genre_female"
 #                Utilisez "1" pour le modèle nul (intercept seul).
 #   model_name : identifiant du modèle (ex. "M1_pedestrians")
@@ -752,9 +781,9 @@ run_linear <- function(df_est, rhs, model_name, ref = NULL) {
   # ref : résultat de run_linear(..., "1", "M0") pour comparer au même modèle
   #       constant global. Si NULL, un modèle constant est estimé localement.
 
-  formula_obj  <- as.formula(paste("speed_kmh_kalman_t1 ~", rhs))
+  formula_obj  <- as.formula(paste(SPEED_TARGET, "~", rhs))
 
-  vars_used <- unique(c("speed_kmh_kalman_t1", all.vars(formula_obj)))
+  vars_used <- unique(c(SPEED_TARGET, all.vars(formula_obj)))
   vars_used <- vars_used[vars_used %in% names(df_est)]
   data      <- df_est[, vars_used, drop = FALSE]
   for (cn in names(data)) {
@@ -777,7 +806,7 @@ run_linear <- function(df_est, rhs, model_name, ref = NULL) {
     ll_null <- ref$metrics$LL_final
     k_null  <- ref$metrics$K
   } else {
-    fit0    <- lm(speed_kmh_kalman_t1 ~ 1, data = data)
+    fit0    <- lm(as.formula(paste(SPEED_TARGET, "~ 1")), data = data)
     ll_null <- as.numeric(logLik(fit0))
     k_null  <- 2   # mu + sigma
   }
@@ -914,9 +943,9 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
   # par trajet : panel_id_col="rider_id", cor_id_col=c("rider_id","source")).
   cor_cols   <- if (is.null(cor_id_col)) panel_cols else unique(c(panel_cols, cor_id_col))
 
-  formula_obj <- as.formula(paste0("speed_kmh_kalman_t1 ~ ", rhs))
+  formula_obj <- as.formula(paste(SPEED_TARGET, "~", rhs))
 
-  vars_used <- unique(c("speed_kmh_kalman_t1", panel_cols, cor_cols,
+  vars_used <- unique(c(SPEED_TARGET, panel_cols, cor_cols,
                         if (ar_order >= 1) time_col else NULL,
                         all.vars(as.formula(paste("~", rhs)))))
   vars_used <- vars_used[vars_used %in% names(df_est)]
@@ -985,9 +1014,9 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
 
   # ── Log-vraisemblance, ρ² et LRT vs nul (même structure RE + AR, β = μ) ──────
   ll <- as.numeric(logLik(fit)); k <- attr(logLik(fit), "df")
-  ll_null_ols <- as.numeric(logLik(lm(speed_kmh_kalman_t1 ~ 1, data = data)))
+  ll_null_ols <- as.numeric(logLik(lm(as.formula(paste(SPEED_TARGET, "~ 1")), data = data)))
   fit_null <- tryCatch(
-    nlme::lme(speed_kmh_kalman_t1 ~ 1,
+    nlme::lme(as.formula(paste(SPEED_TARGET, "~ 1")),
               random      = as.formula(paste("~ 1 |", paste(used_panel, collapse = "/"))),
               correlation = .cor_struct(cor_grp),
               data = data, method = "ML", control = ctrl),
@@ -1215,7 +1244,7 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
 #   pour que M5 et M6 soient comparables sans effet de changement de paquet.
 # ══════════════════════════════════════════════════════════════════════════════
 fit_mixed_nlme <- function(df_est, rhs, panel_id_col = "rider_id",
-                           method = "ML", target = "speed_kmh_kalman_t1") {
+                           method = "ML", target = SPEED_TARGET) {
   f  <- as.formula(paste(target, "~", rhs))
   vs <- unique(c(target, panel_id_col, all.vars(as.formula(paste("~", rhs)))))
   d  <- df_est[, vs[vs %in% names(df_est)], drop = FALSE]
@@ -1238,6 +1267,149 @@ fit_mixed_nlme <- function(df_est, rhs, panel_id_col = "rider_id",
 #   estimation n'est refaite, seules les colonnes affichées sont restreintes.
 #   Marche sur lme4::lmer comme sur nlme::lme.
 # ══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
+# TEST DE WALD MULTI-DF CLUSTER-ROBUSTE (CR2 + HTZ)
+# ══════════════════════════════════════════════════════════════════════════════
+# Analogue ROBUSTE de la LRT pour decider si un TERME peut etre retire.
+#
+#   H0 : TOUS les coefficients du terme valent 0 simultanement (R beta = 0).
+#   W  = (R b)' [R V R']^-1 (R b),  avec V = variance cluster-robuste CR2.
+#
+# Trois differences avec la LRT :
+#   - elle ne compare pas deux vraisemblances, donc aucun reajustement n'est
+#     necessaire et le N ne peut pas changer d'un modele a l'autre ;
+#   - elle n'exige PAS que la structure de dependance soit bien specifiee,
+#     contrairement a la LRT qui repose sur l'egalite de l'information ;
+#   - test = "HTZ" (Tipton & Pustejovsky) approxime la loi par un F a df
+#     denominateur estime : c'est le test recommande quand le nombre de
+#     clusters est faible, ce qui est le cas ici (G ~ 18-19 riders).
+#
+# Un terme factoriel ou une interaction produit PLUSIEURS coefficients ; le
+# retirer signifie les annuler tous a la fois, d'ou le test multi-df.
+
+# Positions des coefficients engendres par `term` dans le vecteur des effets
+# fixes, via l'attribut "assign" de la matrice de design.
+.term_coef_idx <- function(fit, term) {
+  mm  <- model.matrix(formula(fit), data = nlme::getData(fit))
+  tl  <- attr(terms(formula(fit)), "term.labels")
+  asg <- attr(mm, "assign")
+  k   <- match(term, tl)
+  if (is.na(k)) stop(sprintf("terme '%s' absent de la formule.\n  Termes : %s",
+                             term, paste(tl, collapse = ", ")), call. = FALSE)
+  idx <- which(asg == k)
+  if (!length(idx)) stop(sprintf("terme '%s' n'engendre aucun coefficient.", term), call. = FALSE)
+  idx
+}
+
+# Table des tests de Wald robustes, un par terme : le pendant d'une ANOVA de
+# type III, mais avec la variance CR2. Le terme au p le plus eleve est le
+# candidat au retrait.
+wald_terms <- function(fit, cluster_col = "rider_id", test = "HTZ", terms = NULL) {
+  if (!requireNamespace("clubSandwich", quietly = TRUE)) {
+    warning("clubSandwich absent → test de Wald robuste indisponible"); return(NULL)
+  }
+  d  <- tryCatch(nlme::getData(fit), error = function(e) NULL)
+  cl <- if (!is.null(d) && cluster_col %in% names(d)) d[[cluster_col]] else NULL
+  if (is.null(cl)) { warning(sprintf("colonne cluster '%s' introuvable", cluster_col)); return(NULL) }
+  tl <- attr(terms(formula(fit)), "term.labels")
+  if (!is.null(terms)) tl <- intersect(terms, tl)
+  rows <- lapply(tl, function(tm) {
+    idx <- .term_coef_idx(fit, tm)
+    w <- tryCatch(clubSandwich::Wald_test(
+           fit, constraints = clubSandwich::constrain_zero(idx),
+           vcov = "CR2", cluster = cl, test = test, tidy = TRUE),
+         error = function(e) NULL)
+    if (is.null(w)) return(NULL)
+    data.frame(terme = tm, q = length(idx), Fstat = w$Fstat,
+               df_num = w$df_num, df_denom = w$df_denom, p = w$p_val,
+               stringsAsFactors = FALSE)
+  })
+  out <- do.call(rbind, Filter(Negate(is.null), rows))
+  if (is.null(out)) return(NULL)
+  out <- out[order(-out$p), ]           # candidat au retrait en tete
+  attr(out, "n_clusters") <- length(unique(cl))
+  attr(out, "test") <- test
+  out
+}
+
+# Affichage + candidat au retrait.
+print_wald_terms <- function(fit, cluster_col = "rider_id", model_name = NULL,
+                             test = "HTZ", alpha = 0.05) {
+  w <- wald_terms(fit, cluster_col, test)
+  if (is.null(w)) return(invisible(NULL))
+  cat(sprintf("%s— Wald multi-df cluster-robuste (CR2, %s ; cluster = %s, %d clusters)\n",
+              if (is.null(model_name)) "" else paste0(model_name, " "),
+              test, cluster_col, attr(w, "n_clusters")))
+  cat("  H0 : tous les coefficients du terme sont nuls\n\n")
+  sh <- data.frame(terme = w$terme, q = w$q,
+                   F. = round(w$Fstat, 3), df_denom = round(w$df_denom, 2),
+                   p = signif(w$p, 3),
+                   ` ` = ifelse(w$p < .001, "***", ifelse(w$p < .01, "**",
+                         ifelse(w$p < .05, "*", ifelse(w$p < .1, ".", "")))),
+                   check.names = FALSE)
+  print(sh, row.names = FALSE)
+  drop <- w$terme[1]
+  if (w$p[1] >= alpha)
+    cat(sprintf("\n  → candidat au retrait : %s  (p = %.4f >= %.2f)\n", drop, w$p[1], alpha))
+  else
+    cat(sprintf("\n  → aucun terme retirable : le moins significatif est %s (p = %.4f)\n",
+                drop, w$p[1]))
+  invisible(w)
+}
+
+# Elimination descendante pilotee par le Wald robuste.
+#
+# A chaque tour : on ajuste le modele, on teste CHAQUE terme par un Wald
+# multi-df CR2/HTZ, et on retire celui dont le p est le plus eleve tant qu'il
+# depasse `alpha`. Contrairement a la chaine LRT :
+#   - aucune comparaison de vraisemblances, donc rien n'exige que la structure
+#     de dependance soit bien specifiee ;
+#   - le N ne peut pas varier d'une etape a l'autre pour cause de NA, puisque
+#     le jeu de variables ne fait que retrecir (on le fige au depart) ;
+#   - l'ordre de retrait n'est plus choisi a la main : il sort des donnees.
+#
+# `keep` protege des termes qu'on veut conserver quoi qu'il arrive (ancrage
+# theorique). Retour : list(rhs, fit, trace).
+select_terms_wald <- function(df_est, rhs, model_name = "sel_wald",
+                              panel_id_col = "rider_id", cor_id_col = NULL,
+                              time_col = "second", ar_order = 0,
+                              cluster_col = "rider_id", alpha = 0.05,
+                              keep = character(0), method = "ML",
+                              max_steps = 50, verbose = TRUE) {
+  fe <- rhs; trace <- NULL; fit <- NULL
+  for (step in seq_len(max_steps)) {
+    fit <- run_mixed_linear_panel_ar(
+      df_est, rhs = fe, model_name = model_name,
+      panel_id_col = panel_id_col, cor_id_col = cor_id_col, time_col = time_col,
+      ar_order = ar_order, method = method,
+      verbose = FALSE, make_plots = FALSE, save = FALSE)
+    w <- wald_terms(fit$fit, cluster_col = cluster_col)
+    if (is.null(w)) { warning("Wald indisponible — chaine interrompue"); break }
+    cand <- w[!w$terme %in% keep, , drop = FALSE]
+    if (!nrow(cand) || cand$p[1] < alpha) {
+      if (verbose) {
+        if (!nrow(cand)) cat("\n  → il ne reste que des termes proteges.\n")
+        else cat(sprintf("\n  → arret : le moins significatif est %s (p = %.4f < %.2f)\n",
+                         cand$terme[1], cand$p[1], alpha))
+      }
+      break
+    }
+    drop <- cand$terme[1]
+    if (verbose)
+      cat(sprintf("  etape %-2d  retrait de %-38s F(%d, %5.1f) = %7.3f  p = %.4f  [K=%d, N=%d]\n",
+                  step, drop, cand$df_num[1], cand$df_denom[1], cand$Fstat[1], cand$p[1],
+                  fit$metrics$K, fit$metrics$N))
+    trace <- rbind(trace, data.frame(
+      etape = step, terme_retire = drop, q = cand$q[1],
+      F_HTZ = round(cand$Fstat[1], 3), df_denom = round(cand$df_denom[1], 2),
+      p_Wald = signif(cand$p[1], 4), K_avant = fit$metrics$K, N = fit$metrics$N,
+      stringsAsFactors = FALSE))
+    fe <- drop_term(fe, drop)
+    if (!nzchar(fe)) { fe <- "1"; break }
+  }
+  list(rhs = fe, fit = fit, trace = trace)
+}
+
 print_robust_tp <- function(fit, cluster_col = "rider_id", model_name = NULL,
                             digits = 3, show_df = FALSE) {
   pf <- .robust_params_df(fit, cluster_col)

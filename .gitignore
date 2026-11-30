@@ -17,7 +17,10 @@
 *.bak
 *.jpeg
 *.csv
-
+*.pdf
+*.joblib
+*.numbers
+*.geojson
 # ======================
 # Python
 # ======================
@@ -59,3 +62,6 @@ outputs/
 # VS Code
 # ======================
 .vscode/
+
+# Cache MNT IGN (enrich_road_slope.py)
+elevation_cache_raster/

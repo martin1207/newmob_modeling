@@ -22,9 +22,20 @@ Filtres appliqués :
 
 Vitesse :
   - speed_kmh        : VitGPS(km/h) du téléphone (sous-estime ~20 %)
-  - speed_kmh_kalman : vitesse GPS lissée par filtre de Kalman position
-    (CV 2D) + lisseur RTS, cf. speed/compare_speed_scooter_gps.ipynb §2
-    (référence validée contre le compteur du scooter, r≈0.86)
+  - Kalman GPS (position CV 2D, cf. speed/compare_speed_scooter_gps.ipynb §2)
+    — MÊME filtre, mêmes fixes, mêmes paramètres ; seule la passe arrière
+    change. Quatre colonnes, à t et à t+1 s :
+      · speed_kmh_kalman_filt     / _filt_t1 : estimation FILTRÉE x̂(k|k),
+        passe avant seule. Causale (n'utilise que le passé), donc utilisable
+        comme prédicteur sans fuite d'information du futur ; en contrepartie
+        plus bruitée, avec un retard de phase et un transitoire de convergence
+        au début du clip (état initialisé à vitesse nulle).
+      · speed_kmh_kalman_rts      / _rts_t1  : estimation LISSÉE x̂(k|N), passe
+        arrière RTS comprise. Référence validée contre le compteur du scooter
+        (r≈0.86), mais NON causale : chaque point utilise tout le clip.
+      · speed_kmh_kalman          / _t1      : alias historique de la variante
+        RTS (valeurs strictement identiques à _rts). Conservé pour ne pas
+        casser escooter_linear_speed_R.ipynb / functions_linear.R.
 
 Virages (turn_label) :
   Les virages ne sont PLUS exclus via le GyrZ. Ils sont détectés à partir du
@@ -116,7 +127,7 @@ _FOCAL_PX = (IMAGE_WIDTH_PX / 2.0) / math.tan(math.radians(HFOV_DEG) / 2.0)
 # ── Mapping codes ────────────────────────────────────────────────────────────
 CODE_LABELS = {
     "CONFIRM":           {"0": "Reject", "1": "Accept", "2": "Review"},
-    "VRU_T YPE":          {"1": "Pedestrian", "2": "Cyclist", "3": "E-scooter",
+    "VRU_TYPE":           {"1": "Pedestrian", "2": "Cyclist", "3": "E-scooter",
                           "4": "Other MMV",  "5": "Motor",   "6": "Animal",
                           "7": "Stationary", "9": "Unknown"},
     "INTERACTION_TYPE":  {"1": "Same-direction", "2": "Opposite-direction",
@@ -233,7 +244,7 @@ ROAD_GPKG            = '/Volumes/My Passport/NEWMOB/road_with_slope.geojson'
 PARTICIPANTS_XLS     = '/Volumes/My Passport/NEWMOB/participants_NewMob_Electromob_VAE_TE.xlsx'
 OUTPUT_FILE          = '/Volumes/My Passport/NEWMOB/clean_dataset.csv'
 DETECTIONS_FILE      = '/Volumes/My Passport/NEWMOB/clean_dataset_vru_detections.csv'
-INTERSECTIONS_CSV    = '/Volumes/My Passport/NEWMOB/clips_intersections/recap_intersections.csv'
+INTERSECTIONS_GPKG   = '/Volumes/My Passport/NEWMOB/intersections.gpkg'
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -265,21 +276,29 @@ def find_imu_candidates(prefix):
 import kalman_speed
 
 
-def kalman_gps_speed_kmh(imu, sigma_a=1.5, r=9.0, fix_hz=KALMAN_FIX_HZ):
-    """Vitesse GPS Kalman (km/h) alignée sur l'index de `imu`. NaN là où le
-    trajet n'a pas de position GPS valide. Voir kalman_speed.gps_speed_kmh
-    (filtre identique au notebook, Q piloté par sigma_a m/s²).
+def kalman_gps_speeds(imu, sigma_a=1.5, r=9.0, fix_hz=KALMAN_FIX_HZ):
+    """Couple (rts, filt) de Series alignées sur l'index de `imu`, en km/h.
+    NaN là où le trajet n'a pas de position GPS valide.
+
+    Les deux sortent du MÊME filtre de Kalman position (une seule passe, cf.
+    kalman_speed.gps_speed_kmh_both) et ne diffèrent que par la passe arrière :
+      rts  = x̂(k|N), lissée RTS — référence validée contre le compteur, non
+             causale (utilise tout le clip, y compris le futur du point).
+      filt = x̂(k|k), passe avant seule — causale, plus bruitée, avec retard de
+             phase et transitoire de convergence en début de clip.
 
     `fix_hz` décime les positions à la cadence réelle du récepteur AVANT le
-    filtre (cf. KALMAN_FIX_HZ) ; `imu` reste à 100 Hz et la Series renvoyée
-    garde une valeur par ligne."""
+    filtre (cf. KALMAN_FIX_HZ) ; `imu` reste à 100 Hz et les Series renvoyées
+    gardent une valeur par ligne."""
     if not {"TimeStamp", "Lat", "Long"}.issubset(imu.columns):
-        return pd.Series(np.nan, index=imu.index, dtype=float)
-    v = kalman_speed.gps_speed_kmh(
+        nan = pd.Series(np.nan, index=imu.index, dtype=float)
+        return nan, nan.copy()
+    v_rts, v_filt = kalman_speed.gps_speed_kmh_both(
         imu["TimeStamp"].values, imu["Lat"].values, imu["Long"].values,
         sigma_a=sigma_a, r=r, fix_hz=fix_hz
     )
-    return pd.Series(v, index=imu.index, dtype=float)
+    return (pd.Series(v_rts, index=imu.index, dtype=float),
+            pd.Series(v_filt, index=imu.index, dtype=float))
 
 
 def pct_fix_dt_below(imu, thresh_s=0.02):
@@ -544,7 +563,16 @@ def load_enc_meta_full(enc_csv: str) -> dict:
             code = str(int(float(raw)))
         except (ValueError, TypeError):
             return str(raw).strip()
-        return CODE_LABELS.get(field, {}).get(code, code)
+        # Un champ absent de CODE_LABELS renverrait le code brut en guise de
+        # libellé, et tous les tests `label == "Pedestrian"` deviendraient faux
+        # SANS erreur. C'est exactement ce qui s'est produit avec la clé
+        # "VRU_T YPE" (espace parasite) : n_pedestrians et n_cyclists à zéro sur
+        # tout le dataset. On le signale désormais au lieu de le subir.
+        if field not in CODE_LABELS:
+            warnings.warn(f"CODE_LABELS n'a pas de champ '{field}' : "
+                          f"le code brut sera utilisé comme libellé", RuntimeWarning)
+            return code
+        return CODE_LABELS[field].get(code, code)
 
     for _, row in df.iterrows():
         try:
@@ -1629,23 +1657,65 @@ def frame_in_obstacle(frame, intervals):
 
 
 # ── Intersections ─────────────────────────────────────────────────────────────
-def load_intersection_intervals_for_prefix(prefix: str, intersections_csv: str) -> list:
-    """Retourne la liste des intervalles [frame_start, frame_end] pour les passages
-    en intersection du trajet `prefix`, depuis recap_intersections.csv.
+# ═════════════════════════════════════════════════════════════════════════════
+# INTERSECTIONS — test point-dans-polygone sur intersections.gpkg
+# ─────────────────────────────────────────────────────────────────────────────
+# Remplace l'ancienne lecture de clips_intersections/recap_intersections.csv,
+# qui n'existait plus et dont l'échec était avalé par un `except Exception`
+# silencieux : at_intersection retombait à 0 partout sans aucun message.
+#
+# La couche gpkg (27 polygones, EPSG:4326, Lyon/Marseille/Paris) est croisée
+# avec les positions GPS de l'IMU, comme road_with_slope.geojson plus haut.
+# Couverture obtenue : 18 trajets et 9 riders, contre 5 et 2 avec le CSV.
+# ═════════════════════════════════════════════════════════════════════════════
+def load_intersection_polygons(gpkg_path: str):
+    """Charge les polygones d'intersection en WGS84 + leur index spatial.
 
-    Le fichier identifie les trajets via la colonne `video` (ex: '335t_2023-…_.mp4').
-    Le prefix correspond au nom de la vidéo sans extension.
+    Échoue bruyamment si le fichier est absent : une variable qui disparaît en
+    silence est pire qu'un plantage.
     """
-    try:
-        df = pd.read_csv(intersections_csv)
-        df.columns = df.columns.str.strip()
-        # Normaliser : retirer .mp4 et espaces
-        df['_prefix'] = df['video'].str.replace(r'\.mp4$', '', regex=True).str.strip()
-        mask = df['_prefix'] == prefix
-        sub = df.loc[mask, ['frame_start', 'frame_end']].apply(pd.to_numeric, errors='coerce').dropna()
-        return list(zip(sub['frame_start'].astype(int), sub['frame_end'].astype(int)))
-    except Exception:
-        return []
+    if not os.path.exists(gpkg_path):
+        raise FileNotFoundError(
+            f"Couche d'intersections introuvable : {gpkg_path}\n"
+            "  at_intersection ne peut pas être calculée. Corriger le chemin "
+            "ou retirer la variable du pipeline.")
+    gdf = gpd.read_file(gpkg_path)
+    if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
+        gdf = gdf.to_crs(epsg=4326)
+    return gdf
+
+
+def frames_in_intersection(imu: pd.DataFrame, gdf) -> set:
+    """Ensemble des `frame_corrected` dont AU MOINS une ligne IMU (~3.3 par
+    frame à 100 Hz pour 30 fps) tombe dans un polygone d'intersection.
+
+    Le GPS de l'IMU est en WGS84 comme la couche — pas de reprojection. Le test
+    exact `within` n'est fait que sur les points de la bbox du polygone : à 27
+    polygones dispersés sur trois villes, la quasi-totalité est écartée d'emblée.
+    """
+    need = {'Lat', 'Long', 'frame_corrected'}
+    if not need.issubset(imu.columns):
+        return set()
+    sub = imu.dropna(subset=['Lat', 'Long', 'frame_corrected'])
+    if sub.empty:
+        return set()
+    lon = sub['Long'].to_numpy(dtype=float)
+    lat = sub['Lat'].to_numpy(dtype=float)
+    hit = np.zeros(len(sub), dtype=bool)
+    for geom in gdf.geometry:
+        minx, miny, maxx, maxy = geom.bounds
+        box = (lon >= minx) & (lon <= maxx) & (lat >= miny) & (lat <= maxy)
+        idx = np.flatnonzero(box & ~hit)          # inutile de retester un point déjà pris
+        if idx.size == 0:
+            continue
+        pts = gpd.GeoSeries(gpd.points_from_xy(lon[idx], lat[idx]), crs='EPSG:4326')
+        hit[idx] = pts.within(geom).to_numpy()
+    return set(sub.loc[hit, 'frame_corrected'].astype(int))
+
+
+INTER_GDF = load_intersection_polygons(INTERSECTIONS_GPKG)
+print(f"Intersections : {len(INTER_GDF)} polygones chargés depuis "
+      f"{os.path.basename(INTERSECTIONS_GPKG)}")
 
 
 all_rows = []
@@ -1668,7 +1738,6 @@ for enc_path in sorted(encounter_files):
     obs_candidates     = glob.glob(os.path.join(CODEBOOK_DIR, f'{prefix}*obstacle_zones*.csv'))
     df_obstacles       = pd.read_csv(obs_candidates[0]) if obs_candidates else None
     obs_intervals      = load_obstacle_intervals(df_obstacles)
-    inter_intervals    = load_intersection_intervals_for_prefix(prefix, INTERSECTIONS_CSV)
 
     # Détections autodetect + filtrage par encounters confirmés (cf. overlay_annotations.py)
     enc_csv_path     = find_enc_csv_path(prefix, CODEBOOK_DIR)
@@ -1679,7 +1748,6 @@ for enc_path in sorted(encounter_files):
     print(f"\n▶  {prefix}")
     print(f"   IMU           : {os.path.basename(imu_path)}")
     print(f"   Obstacles     : {os.path.basename(obs_candidates[0]) if obs_candidates else 'aucun'}")
-    print(f"   Intersections : {len(inter_intervals)} intervalle(s)")
     print(f"   Autodetect    : {os.path.basename(autodet_csv_path) if autodet_csv_path else 'aucun'}")
     n_with_dist = int(det_df['distance_m'].notna().sum()) if not det_df.empty else 0
     print(f"   Détections    : {len(det_df)} bbox confirmées  (distance prédite : {n_with_dist})")
@@ -1708,19 +1776,29 @@ for enc_path in sorted(encounter_files):
         if n_nan_speed > 0:
             print(f"   VitGPS NaN : {n_nan_speed} → {n_interpolated} interpolées")
 
-        # Vitesse GPS lissée par Kalman position + RTS (cf. speed/§2), calculée
-        # sur les fixes GPS du clip puis interpolée par ligne IMU. Se joint
-        # ensuite comme speed_kmh (colonne speed_kmh_kalman).
+        # Vitesse GPS par Kalman position (cf. speed/§2), calculée sur les
+        # fixes GPS du clip puis interpolée par ligne IMU. Deux variantes du
+        # même filtre : _rts (lissée, non causale) et _filt (passe avant seule,
+        # causale). speed_kmh_kalman reste l'alias historique de _rts.
         pct_burst = pct_fix_dt_below(imu)
-        imu["speed_kmh_kalman"] = kalman_gps_speed_kmh(imu)
-        n_kal_ok = int(imu["speed_kmh_kalman"].notna().sum())
+        kal_rts, kal_filt = kalman_gps_speeds(imu)
+        imu["speed_kmh_kalman_rts"]  = kal_rts
+        imu["speed_kmh_kalman_filt"] = kal_filt
+        imu["speed_kmh_kalman"]      = kal_rts          # alias rétrocompatible
+        n_kal_ok = int(kal_rts.notna().sum())
         print(f"   Kalman GPS : {n_kal_ok}/{len(imu)} lignes avec vitesse "
-              f"(moy {imu['speed_kmh_kalman'].mean():.1f} km/h, "
+              f"(RTS {kal_rts.mean():.1f} / filtrée {kal_filt.mean():.1f} km/h, "
               f"décimation {KALMAN_FIX_HZ or 0:g} Hz)"
               if n_kal_ok else "   Kalman GPS : aucune position exploitable")
         print(f"   Sur-éch.   : {pct_burst}% des fixes bruts espacés de <20 ms")
 
         imu["frame_corrected"] = imu["frame"] - GPS_OFFSET_FRAMES
+
+        # Frames passant dans un polygone d'intersection (test GPS ponctuel).
+        # Doit venir APRÈS frame_corrected : c'est l'espace de frames sur lequel
+        # frame_df est aligné.
+        inter_frames = frames_in_intersection(imu, INTER_GDF)
+        print(f"   Intersections : {len(inter_frames)} frame(s) dans un polygone")
 
         # ── Steering (cf. overlay_annotations.py) ─────────────────────────────
         # GyrZ moyen par frame brute (le CSV IMU a plusieurs lignes/frame),
@@ -1762,13 +1840,10 @@ for enc_path in sorted(encounter_files):
         for col_label, value in session_ctx.items():
             frame_df[col_label] = value
 
-        # Flag at_intersection : 1 si la frame est dans un intervalle d'intersection
-        if inter_intervals:
-            frame_df['at_intersection'] = frame_df['frame'].apply(
-                lambda f: int(any(s <= f <= e for s, e in inter_intervals))
-            )
-        else:
-            frame_df['at_intersection'] = 0
+        # Flag at_intersection : 1 si la frame tombe dans un polygone (cf.
+        # frames_in_intersection). Ensemble vide -> 0 partout, mais le nombre de
+        # frames concernées est affiché plus haut, donc l'absence est visible.
+        frame_df['at_intersection'] = frame_df['frame'].isin(inter_frames).astype(int)
 
         if frame_df.empty:
             print("   ℹ  Aucune détection autodetect confirmée (frame_df vide)")
@@ -1783,8 +1858,11 @@ for enc_path in sorted(encounter_files):
         FPS_STEP  = int(round(VIDEO_FPS))
         speed_map = imu.drop_duplicates("frame_corrected").set_index("frame_corrected")["VitGPS(km/h)"].to_dict()
         frame_df["speed_kmh_t1"] = frame_df["frame"].add(FPS_STEP).map(speed_map)
-        kalman_map = imu.drop_duplicates("frame_corrected").set_index("frame_corrected")["speed_kmh_kalman"].to_dict()
-        frame_df["speed_kmh_kalman_t1"] = frame_df["frame"].add(FPS_STEP).map(kalman_map)
+        imu_uniq = imu.drop_duplicates("frame_corrected").set_index("frame_corrected")
+        for _src, _dst in [("speed_kmh_kalman_rts",  "speed_kmh_kalman_rts_t1"),
+                           ("speed_kmh_kalman_filt", "speed_kmh_kalman_filt_t1"),
+                           ("speed_kmh_kalman",      "speed_kmh_kalman_t1")]:
+            frame_df[_dst] = frame_df["frame"].add(FPS_STEP).map(imu_uniq[_src].to_dict())
 
         # (Virages : plus d'exclusion — labellisés via turn_label depuis le GPS.)
 
@@ -1811,11 +1889,14 @@ for enc_path in sorted(encounter_files):
         # dans la même source après concaténation).
         last_frame = frame_df["frame"].max()
         frame_df.loc[frame_df["frame"] == last_frame, "speed_kmh_t1"] = np.nan
-        frame_df.loc[frame_df["frame"] == last_frame, "speed_kmh_kalman_t1"] = np.nan
+        for _c in ("speed_kmh_kalman_t1", "speed_kmh_kalman_rts_t1",
+                   "speed_kmh_kalman_filt_t1"):
+            frame_df.loc[frame_df["frame"] == last_frame, _c] = np.nan
 
         # Jointure IMU (vitesse GPS brute, vitesse Kalman, gyro)
         imu_sub = (
-            imu[["frame_corrected", "VitGPS(km/h)", "speed_kmh_kalman", "GyrZ(deg/s)"]]
+            imu[["frame_corrected", "VitGPS(km/h)", "speed_kmh_kalman",
+                 "speed_kmh_kalman_rts", "speed_kmh_kalman_filt", "GyrZ(deg/s)"]]
             .rename(columns={
                 "frame_corrected": "frame",
                 "VitGPS(km/h)":    "speed_kmh",
@@ -1832,8 +1913,12 @@ for enc_path in sorted(encounter_files):
         keep = [
     "source", "frame",
     "speed_kmh", "speed_kmh_t1",
-    # Vitesse GPS lissée par Kalman position + RTS (réf. compteur, cf. speed/§2)
+    # Kalman GPS position (cf. speed/§2) : _filt = passe avant seule (causale),
+    # _rts = lissée RTS (réf. compteur, non causale). speed_kmh_kalman[_t1] est
+    # l'alias historique de _rts, gardé pour le pipeline R existant.
     "speed_kmh_kalman", "speed_kmh_kalman_t1",
+    "speed_kmh_kalman_rts", "speed_kmh_kalman_rts_t1",
+    "speed_kmh_kalman_filt", "speed_kmh_kalman_filt_t1",
     "gyrz_deg_s",
     # Steering (Δyaw intégré sur 1 s, cf. overlay_annotations.py)
     "steering_choice", "delta_yaw_deg",
@@ -2083,8 +2168,10 @@ else:
         n_frames_uniq               = ("frame", "nunique"),
         speed_mean                  = ("speed_kmh", "mean"),
         speed_max                   = ("speed_kmh", "max"),
-        speed_kalman_mean           = ("speed_kmh_kalman", "mean"),
-        speed_kalman_max            = ("speed_kmh_kalman", "max"),
+        speed_kalman_mean           = ("speed_kmh_kalman_rts", "mean"),
+        speed_kalman_max            = ("speed_kmh_kalman_rts", "max"),
+        speed_kalman_filt_mean      = ("speed_kmh_kalman_filt", "mean"),
+        speed_kalman_filt_max       = ("speed_kmh_kalman_filt", "max"),
         n_vru_total_mean            = ("n_vru_total", "mean"),
         n_vru_total_max             = ("n_vru_total", "max"),
         road_width_mean             = ("road_width_perp_m", "mean"),
