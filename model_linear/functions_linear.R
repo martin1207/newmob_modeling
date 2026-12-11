@@ -13,6 +13,8 @@ suppressPackageStartupMessages({
   if (!requireNamespace("ggeffects", quietly = TRUE)) install.packages("ggeffects", repos = "https://cloud.r-project.org")
   library(MuMIn)      # r.squaredGLMM : R² marginal et conditionnel
   library(nlme)       # lme (+ corARMA) : tous les modèles mixtes
+  library(ggplot2)    # diag_lme_assumptions
+  library(patchwork)  # assemblage des panneaux de diag_lme_assumptions
 })
 
 # ── Labels LaTeX ──────────────────────────────────────────────────────────────
@@ -992,11 +994,11 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
   ctrl        <- nlme::lmeControl(opt = "nlminb", maxIter = 300, msMaxIter = 300, returnObject = TRUE)
   reml_method <- if (use_reml) "REML" else "ML"
 
-  fit_one <- function(grp, cgrp = cor_grp) {
+  fit_one <- function(grp, cgrp = cor_grp, meth = reml_method) {
     nlme::lme(formula_obj,
               random      = as.formula(paste("~ 1 |", grp)),
               correlation = .cor_struct(cgrp),
-              data = data, method = reml_method, control = ctrl)
+              data = data, method = meth, control = ctrl)
   }
   used_panel <- panel_cols
   fit <- if (length(panel_cols) == 1) fit_one(nested_grp) else
@@ -1013,7 +1015,17 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
            as.numeric(coef(fit$modelStruct$corStruct, unconstrained = FALSE))
 
   # ── Log-vraisemblance, ρ² et LRT vs nul (même structure RE + AR, β = μ) ──────
+  # `ll` = log-vraisemblance de la méthode d'estimation (REML ou ML). Elle sert
+  # aux comparaisons à effets fixes IDENTIQUES (AIC de M3, tests σ = 0).
+  # Une vraisemblance REML n'est PAS comparable entre effets fixes différents
+  # (Pinheiro & Bates 2000, §2.4.2) : le LRT contre le modèle nul (β = μ) et le
+  # ρ² utilisent donc toujours la vraisemblance ML, obtenue par réajustement en
+  # ML du même modèle quand l'estimation est en REML.
   ll <- as.numeric(logLik(fit)); k <- attr(logLik(fit), "df")
+  fit_ml <- if (!use_reml) fit else tryCatch(
+    fit_one(paste(used_panel, collapse = "/"), cor_grp, "ML"),
+    error = function(e) NULL)
+  ll_ml <- if (is.null(fit_ml)) NA_real_ else as.numeric(logLik(fit_ml))
   ll_null_ols <- as.numeric(logLik(lm(as.formula(paste(SPEED_TARGET, "~ 1")), data = data)))
   fit_null <- tryCatch(
     nlme::lme(as.formula(paste(SPEED_TARGET, "~ 1")),
@@ -1021,14 +1033,14 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
               correlation = .cor_struct(cor_grp),
               data = data, method = "ML", control = ctrl),
     error = function(e) NULL)
-  if (!is.null(fit_null)) {
+  if (!is.null(fit_null) && !is.na(ll_ml)) {
     ll_null <- as.numeric(logLik(fit_null)); k_null <- attr(logLik(fit_null), "df")
-    lrt_stat <- -2 * (ll_null - ll); lrt_df <- k - k_null
+    lrt_stat <- -2 * (ll_null - ll_ml); lrt_df <- k - k_null
     lrt_p <- if (lrt_df > 0) pchisq(lrt_stat, df = lrt_df, lower.tail = FALSE) else NA
   } else { ll_null <- NA; lrt_stat <- NA; lrt_df <- NA; lrt_p <- NA }
 
-  rho2     <- 1 - ll / ll_null_ols
-  rho2_bar <- 1 - (ll - k) / ll_null_ols
+  rho2     <- 1 - ll_ml / ll_null_ols
+  rho2_bar <- 1 - (ll_ml - k) / ll_null_ols
   aic_val  <- AIC(fit); bic_val <- BIC(fit)
 
   sig_str <- if (!is.na(lrt_p) && lrt_p < 0.001) " ***" else
@@ -1049,11 +1061,13 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
   #      H0 σ_rider=0 : random ~1|innermost , AR groupée par innermost (trajet)
   #      H0 σ_pc=0    : random sur les niveaux restants , AR sur la forme nichée
   #    Tests au BORD (variance=0) ⇒ p-value chi²(1) NAÏVE (conservatrice), comme M5.
+  #    Mêmes effets fixes ⇒ on compare dans la MÊME méthode que `ll` (REML vs
+  #    REML ou ML vs ML) ; mélanger les deux rendrait le test sans objet.
   refit_ll <- function(rand_grp, cor_grp) tryCatch(as.numeric(logLik(
     nlme::lme(formula_obj,
               random      = as.formula(paste("~ 1 |", rand_grp)),
               correlation = .cor_struct(cor_grp),
-              data = data, method = "ML", control = ctrl))),
+              data = data, method = reml_method, control = ctrl))),
     error = function(e) NA_real_)
 
   sigma_rider_lrt <- NA; sigma_rider_p <- NA
@@ -1063,7 +1077,7 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
     ll_gls <- tryCatch(as.numeric(logLik(
       nlme::gls(formula_obj,
                 correlation = .cor_struct(cor_grp),
-                data = data, method = "ML",
+                data = data, method = reml_method,
                 control = nlme::glsControl(maxIter = 300, msMaxIter = 300, returnObject = TRUE)))),
       error = function(e) NA_real_)
     if (!is.na(ll_gls)) {
@@ -1133,10 +1147,15 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
               ifelse(is.na(.st_trip),        "---", sprintf("%.2f", .st_trip)),
               ifelse(is.na(.sp_trip),        "---", sprintf("%.4f", .sp_trip))))
   cat(sprintf("  Modèle nul      : LL=%s\n", if (is.na(ll_null)) "NA" else sprintf("%.2f", ll_null)))
-  cat(sprintf("  Modèle principal: K=%d  LL=%.2f\n", k, ll))
+  if (use_reml)
+    cat(sprintf("  Modèle principal: K=%d  LL(REML)=%.2f  LL(ML, réajusté)=%s\n", k, ll,
+                if (is.na(ll_ml)) "NA" else sprintf("%.2f", ll_ml)))
+  else
+    cat(sprintf("  Modèle principal: K=%d  LL=%.2f\n", k, ll))
   cat(sprintf("  Rm²=%.4f  Rc²=%.4f\n", r2_marginal, r2_conditional))
-  cat(sprintf("  rho²=%.4f  AIC=%.1f  BIC=%.1f\n", rho2, aic_val, bic_val))
-  cat(sprintf("  LRT vs nul : chi²(%s)=%s  p=%s%s\n",
+  cat(sprintf("  rho²=%.4f  AIC%s=%.1f  BIC=%.1f\n", rho2,
+              if (use_reml) "(REML)" else "", aic_val, bic_val))
+  cat(sprintf("  LRT vs nul (ML) : chi²(%s)=%s  p=%s%s\n",
               ifelse(is.na(lrt_df), "NA", lrt_df),
               ifelse(is.na(lrt_stat), "NA", sprintf("%.2f", lrt_stat)),
               ifelse(is.na(lrt_p), "NA", sprintf("%.4f", lrt_p)), sig_str))
@@ -1188,7 +1207,9 @@ run_mixed_linear_panel_ar <- function(df_est, rhs, model_name,
 
   metrics <- list(
     Model = model_name, N = N_obs, N_riders = N_riders, K = k,
+    method = reml_method,
     LL_null = round(ll_null_ols, 2), LL_final = round(ll, 2),
+    LL_ML = if (is.na(ll_ml)) NA else round(ll_ml, 2),
     rho2 = round(rho2, 4), rho2_bar = round(rho2_bar, 4),
     AIC = round(aic_val, 2), BIC = round(bic_val, 2),
     LRT_stat = if (!is.na(lrt_stat)) round(lrt_stat, 2) else NA, LRT_df = lrt_df,
@@ -1377,6 +1398,18 @@ select_terms_wald <- function(df_est, rhs, model_name = "sel_wald",
                               keep = character(0), method = "ML",
                               max_steps = 50, verbose = TRUE) {
   fe <- rhs; trace <- NULL; fit <- NULL
+  # Lignes FIGEES au depart : cas complets sur TOUTES les variables du modele
+  # initial. Sans cela, retirer un terme qui a des NA ferait grossir N en cours
+  # de chaine, et les tests successifs ne porteraient plus sur les memes donnees.
+  .vars <- unique(c(SPEED_TARGET, panel_id_col, cor_id_col, cluster_col,
+                    if (ar_order >= 1) time_col,
+                    all.vars(as.formula(paste("~", rhs)))))
+  .vars <- intersect(.vars, names(df_est))
+  .n0   <- nrow(df_est)
+  df_est <- df_est[stats::complete.cases(as.data.frame(df_est)[, .vars, drop = FALSE]), , drop = FALSE]
+  if (verbose && nrow(df_est) < .n0)
+    cat(sprintf("  lignes figees : %d -> %d (cas complets sur le modele de depart)\n",
+                .n0, nrow(df_est)))
   for (step in seq_len(max_steps)) {
     fit <- run_mixed_linear_panel_ar(
       df_est, rhs = fe, model_name = model_name,
@@ -1432,4 +1465,276 @@ print_robust_tp <- function(fit, cluster_col = "rider_id", model_name = NULL,
   invisible(out)
 }
 
-cat("✔ Fonctions R chargées : run_linear, run_mixed_linear_panel, run_mixed_linear_panel_ar,\n  fit_mixed_nlme, print_robust_tp\n")
+# ══════════════════════════════════════════════════════════════════════════════
+# DIAGNOSTIC DES HYPOTHESES D'UN MODELE nlme::lme
+#   Résidus normalisés (AR pris en compte) : vs ajustés, QQ, scale-location, ACF ;
+#   QQ des effets aléatoires rider / trajet. Écrit un PDF par panneau et un CSV
+#   de synthèse dans model_results_linear/<slug>/diagnostics/.
+# ══════════════════════════════════════════════════════════════════════════════
+diag_lme_assumptions <- function(fit, model_name, out_slug = NULL) {
+  slug <- if (is.null(out_slug)) gsub("[^A-Za-z0-9]+", "_", model_name) else out_slug
+  ddir <- file.path("model_results_linear", slug, "diagnostics")
+  dir.create(ddir, recursive = TRUE, showWarnings = FALSE)
+  rr  <- as.numeric(resid(fit, type = "normalized"))  # décorrélés (AR pris en compte)
+  fitv<- as.numeric(fitted(fit))
+  zc  <- function(x) (x - mean(x)) / sd(x)
+  n   <- length(rr)
+  pdf <- data.frame(fitted = fitv, resid = rr)
+
+  # 1. Résidus vs ajustés
+  p1 <- ggplot(pdf, aes(fitted, resid)) +
+    geom_point(alpha = 0.15, size = 0.7, color = "#37474F") +
+    geom_hline(yintercept = 0, color = "#E53935", linewidth = 0.8) +
+    geom_smooth(method = "loess", se = FALSE, color = "#1565C0", linewidth = 0.8, linetype = "dashed") +
+    labs(title = "Normalized residuals vs fitted", x = "Fitted (km/h)", y = "Normalized residual") +
+    theme_bw(base_size = 11)
+
+  # 2. QQ-plot résidus
+  p2 <- ggplot(pdf, aes(sample = resid)) +
+    stat_qq(alpha = 0.2, size = 0.7, color = "#37474F") + stat_qq_line(color = "#E53935", linewidth = 0.8) +
+    labs(title = "Normal Q-Q of normalized residuals", x = "Theoretical quantiles", y = "Sample quantiles") +
+    theme_bw(base_size = 11)
+
+  # 3. Scale-location (homoscédasticité)
+  p3 <- ggplot(pdf, aes(fitted, sqrt(abs(resid)))) +
+    geom_point(alpha = 0.15, size = 0.7, color = "#37474F") +
+    geom_smooth(method = "loess", se = FALSE, color = "#1565C0", linewidth = 0.8) +
+    labs(title = "Scale-Location", x = "Fitted (km/h)", y = expression(sqrt(abs("residual")))) +
+    theme_bw(base_size = 11)
+
+  # 4. ACF des résidus normalisés
+  ci   <- 1.96 / sqrt(n)
+  ac   <- nlme::ACF(fit, resType = "normalized")
+  acf1 <- ac$ACF[ac$lag == 1]; acf2 <- ac$ACF[ac$lag == 2]
+  p4 <- ggplot(ac[ac$lag > 0, ], aes(lag, ACF)) +
+    geom_hline(yintercept = c(-ci, ci), linetype = "dashed", color = "#E53935") +
+    geom_hline(yintercept = 0, color = "grey40") +
+    geom_segment(aes(xend = lag, yend = 0), color = "#1565C0", linewidth = 0.8) +
+    geom_point(color = "#1565C0", size = 1.5) +
+    labs(title = "ACF of normalized residuals", x = "Lag (steps)", y = "Autocorrelation") +
+    theme_bw(base_size = 11)
+
+  # 5-6. QQ-plots des effets aléatoires
+  re_of <- function(nl) tryCatch(ranef(fit, level = nl)[, 1], error = function(e) NULL)
+  re1 <- re_of(1)
+  p5 <- ggplot(data.frame(re = zc(re1)), aes(sample = re)) +
+    stat_qq(size = 1.2, color = "#37474F") + stat_qq_line(color = "#E53935") +
+    labs(title = sprintf("Random-effects Q-Q — rider (n=%d)", length(re1)),
+         x = "Theoretical quantiles", y = "Random effect") + theme_bw(base_size = 11)
+  re2 <- re_of(2)
+  p6 <- if (!is.null(re2) && length(re2) > 2) {
+    ggplot(data.frame(re = zc(re2)), aes(sample = re)) +
+      stat_qq(size = 1.2, color = "#37474F") + stat_qq_line(color = "#E53935") +
+      labs(title = sprintf("Random-effects Q-Q — trip (n=%d)", length(re2)),
+           x = "Theoretical quantiles", y = "Random effect") + theme_bw(base_size = 11)
+  } else plot_spacer()
+
+  fig <- (p1 | p2) / (p3 | p4) / (p5 | p6) +
+    plot_annotation(title = sprintf("Assumption diagnostics — %s", model_name))
+  print(fig)   # aperçu combiné en console
+  # Sauvegarde de CHAQUE panneau en PNG séparé
+  .panels <- list(resid_vs_fitted = p1, qq_resid = p2, scale_location = p3,
+                  acf = p4, qq_ranef_rider = p5, qq_ranef_trip = p6)
+  save_pdf <- function(path, p, w = 6, h = 4.5) {
+    ok <- tryCatch({ ggsave(path, p, width = w, height = h, device = grDevices::cairo_pdf); TRUE },
+                   error = function(e) FALSE)
+    if (!ok) ggsave(path, p, width = w, height = h)   # repli : device pdf par défaut
+  }
+  for (.nm in names(.panels)) {
+    pp <- .panels[[.nm]]
+    if (inherits(pp, "ggplot"))
+      save_pdf(file.path(ddir, sprintf("%s_%s.pdf", slug, .nm)), pp)
+  }
+
+  # ── Résumé numérique ────────────────────────────────────────────────────────
+  sw <- if (n <= 5000) shapiro.test(rr) else shapiro.test(sample(rr, 5000))
+  cat(sprintf("\n=== %s : hypothèses ===\n", model_name))
+  cat(sprintf("  Résidus normalisés : moy=%.3f  sd=%.3f  (attendu 0 / 1)\n", mean(rr), sd(rr)))
+  cat(sprintf("  Skewness=%.3f  Kurtosis excès=%.3f  |z|>3 : %.2f%% (attendu ~0.27%%)\n",
+              mean(zc(rr)^3), mean(zc(rr)^4) - 3, 100 * mean(abs(zc(rr)) > 3)))
+  cat(sprintf("  Shapiro-Wilk : W=%.4f  p=%.3g  (rejet fréquent si n grand — voir QQ-plot)\n",
+              sw$statistic, sw$p.value))
+  cat(sprintf("  ACF résiduelle : lag1=%.3f  lag2=%.3f  (bande ±%.3f) → %s\n", acf1, acf2, ci,
+              if (abs(acf1) < ci) "lag1 dans la bande ✔" else "autocorrélation encore présente au lag1 ⚠"))
+  diag_summary <- data.frame(
+    model = model_name, n = n,
+    resid_mean = round(mean(rr), 4), resid_sd = round(sd(rr), 4),
+    skewness = round(mean(zc(rr)^3), 4),
+    kurtosis_excess = round(mean(zc(rr)^4) - 3, 4),
+    pct_abs_z_gt3 = round(100 * mean(abs(zc(rr)) > 3), 3),
+    shapiro_W = round(as.numeric(sw$statistic), 4),
+    shapiro_p = signif(sw$p.value, 4),
+    acf_lag1 = round(acf1, 4), acf_lag2 = round(acf2, 4),
+    ci_band = round(ci, 4), autocorr_lag1_ok = abs(acf1) < ci,
+    stringsAsFactors = FALSE)
+  write.csv(diag_summary, file.path(ddir, paste0(slug, "_diagnostics.csv")), row.names = FALSE)
+  cat(sprintf("  ✔ figures + résumé → %s\n", ddir))
+  invisible(NULL)
+}
+
+# ── Validation croisée par groupes de riders ─────────────────────────────────
+# Chaque pli retire un paquet de `size` riders : on réajuste les modèles sur les
+# autres et on prédit les riders retirés au niveau POPULATION (level = 0 : un
+# rider inconnu n'a pas d'intercept aléatoire, et l'AR n'est pas utilisée pour
+# prédire). C'est la question « que vaut le modèle pour un nouveau rider ? ».
+
+# Paquets de `size` riders, aussi égaux que possible en nombre d'observations.
+# Glouton : riders du plus gros au plus petit, chacun dans le paquet le moins
+# chargé qui a encore de la place. K = ceiling(n_riders / size).
+# Retour : vecteur nommé rider -> numéro de pli.
+make_rider_folds <- function(df, size = 3, rider_col = "rider_id") {
+  n_r  <- sort(table(as.character(df[[rider_col]])), decreasing = TRUE)
+  K    <- ceiling(length(n_r) / size)
+  load <- numeric(K); cnt <- integer(K)
+  fold <- setNames(integer(length(n_r)), names(n_r))
+  for (r in names(n_r)) {
+    ok <- which(cnt < size)
+    k  <- ok[which.min(load[ok])]
+    fold[r] <- k; load[k] <- load[k] + n_r[[r]]; cnt[k] <- cnt[k] + 1L
+  }
+  fold
+}
+
+# Ajustement lme + AR(p) SANS les extras de run_mixed_linear_panel_ar (pas de
+# réajustement ML, de modèle nul, de CR2, de figures) : même formule, mêmes
+# contrôles, mêmes valeurs de départ, même repli si l'emboîté ne converge pas.
+fit_lme_ar <- function(data, rhs, y = SPEED_TARGET, panel_cols = "rider_id",
+                       cor_cols = NULL, time_col = "second", ar_order = 1,
+                       method = "REML") {
+  cor_cols <- if (is.null(cor_cols)) panel_cols else unique(c(panel_cols, cor_cols))
+  cs <- if (ar_order < 1) NULL else nlme::corARMA(
+    switch(as.character(ar_order), "1" = 0.8, "2" = c(0.5, 0.2), rep(0.2, ar_order)),
+    form = as.formula(paste("~", time_col, "|", paste(cor_cols, collapse = "/"))),
+    p = ar_order, q = 0)
+  ctrl <- nlme::lmeControl(opt = "nlminb", maxIter = 300, msMaxIter = 300, returnObject = TRUE)
+  f    <- as.formula(paste(y, "~", rhs))
+  one  <- function(grp) nlme::lme(f, random = as.formula(paste("~ 1 |", grp)),
+                                  correlation = cs, data = data, method = method, control = ctrl)
+  if (length(panel_cols) == 1) return(one(panel_cols))
+  tryCatch(one(paste(panel_cols, collapse = "/")),
+           error = function(e) one(panel_cols[length(panel_cols)]))
+}
+
+# Termes estimables sur le train d'un pli : on retire (1) les colonnes
+# constantes sur le train (ex. indicatrice portée seulement par les riders du
+# test), (2) les facteurs dont le test a une modalité absente du train,
+# (3) les termes colinéaires (pivot QR de la matrice du train).
+.cv_terms <- function(terms, train, test) {
+  isvar <- terms %in% names(train)
+  ok <- vapply(seq_along(terms), function(i) {
+    if (!isvar[i]) return(TRUE)                         # expression : on la garde
+    x <- train[[terms[i]]]
+    if (length(unique(x)) < 2) return(FALSE)
+    !is.factor(x) || all(unique(as.character(test[[terms[i]]])) %in% levels(droplevels(x)))
+  }, logical(1))
+  keep <- terms[ok]
+  if (length(keep)) {
+    X <- model.matrix(as.formula(paste("~", paste(keep, collapse = " + "))), droplevels(train))
+    q <- qr(X)
+    if (q$rank < ncol(X)) {
+      bad <- unique(attr(X, "assign")[q$pivot[-seq_len(q$rank)]])
+      bad <- bad[bad > 0]                               # 0 = constante
+      if (length(bad)) keep <- keep[-bad]
+    }
+  }
+  list(keep = keep, dropped = setdiff(terms, keep))
+}
+
+.cv_metrics <- function(y, p, ref) {
+  ok <- !is.na(p)
+  e  <- p[ok] - y[ok]
+  data.frame(N = sum(ok), MAE = mean(abs(e)), RMSE = sqrt(mean(e^2)), Biais = mean(e),
+             R2_oos = 1 - sum(e^2) / sum((y[ok] - ref[ok])^2))
+}
+
+# specs : liste nommée de list(rhs, panel, cor, ar, method = "REML").
+# Toutes les évaluations portent sur les MÊMES lignes : cas complets sur les
+# variables de tous les modèles (+ persistance). Références incluses :
+#   Moyenne_train    : moyenne de y sur le train (R2_oos = 0 par construction)
+#   Moyenne_vehicule : moyenne de y par véhicule sur le train
+#   Persistance      : y(t+1) prédit par la vitesse courante `persist_col`
+# Retour : list(pred, folds, par_pli, global, par_vehicule, retires).
+cv_lme_by_rider <- function(df, specs, size = 3, folds = NULL, y = SPEED_TARGET,
+                            rider_col = "rider_id", time_col = "second",
+                            veh_col = "vehicle", persist_col = "speed_t",
+                            verbose = TRUE) {
+  .terms <- function(rhs) setdiff(trimws(strsplit(rhs, "+", fixed = TRUE)[[1]]), c("", "1"))
+  vars <- unique(c(y, rider_col, time_col, veh_col, persist_col,
+                   unlist(lapply(specs, function(s) c(s$panel, s$cor, all.vars(as.formula(paste("~", s$rhs))))))))
+  vars <- intersect(vars, names(df))
+  d <- as.data.frame(df)[, vars, drop = FALSE]
+  for (cn in names(d)) if (is.character(d[[cn]])) d[[cn]] <- factor(d[[cn]])
+  n0 <- nrow(d)
+  d  <- d[complete.cases(d), , drop = FALSE]
+
+  if (is.null(folds)) folds <- make_rider_folds(d, size = size, rider_col = rider_col)
+  d$.fold <- unname(folds[as.character(d[[rider_col]])])
+  if (anyNA(d$.fold)) stop("riders sans pli : ",
+                           paste(unique(d[[rider_col]][is.na(d$.fold)]), collapse = ", "))
+  K <- max(d$.fold)
+  grp_cols <- unique(c(rider_col, unlist(lapply(specs, function(s) c(s$panel, s$cor)))))
+  if (verbose)
+    cat(sprintf("CV par riders : %d lignes communes (sur %d), %d riders, %d plis de %d riders\n",
+                nrow(d), n0, length(unique(d[[rider_col]])), K, size))
+
+  pred <- list(); retires <- list()
+  for (k in seq_len(K)) {
+    tr <- droplevels(d[d$.fold != k, , drop = FALSE])
+    te <- d[d$.fold == k, , drop = FALSE]
+    # covariables facteurs du test sur les modalités du train (pas les
+    # identifiants de groupes : les riders du test sont par définition inconnus)
+    for (cn in setdiff(names(te), grp_cols)) if (is.factor(te[[cn]]))
+      te[[cn]] <- factor(as.character(te[[cn]]), levels = levels(tr[[cn]]))
+    out <- data.frame(fold = k, rider = as.character(te[[rider_col]]),
+                      vehicle = if (veh_col %in% names(te)) as.character(te[[veh_col]]) else NA,
+                      y = te[[y]], ref = mean(tr[[y]]), stringsAsFactors = FALSE)
+    out$Moyenne_train <- out$ref
+    if (veh_col %in% names(tr)) {
+      mv <- tapply(tr[[y]], as.character(tr[[veh_col]]), mean)
+      out$Moyenne_vehicule <- unname(mv[out$vehicle])
+    }
+    if (persist_col %in% names(te)) out$Persistance <- te[[persist_col]]
+
+    for (m in names(specs)) {
+      s  <- specs[[m]]
+      tt <- .cv_terms(.terms(s$rhs), tr, te)
+      if (length(tt$dropped))
+        retires[[length(retires) + 1]] <- data.frame(fold = k, modele = m, terme = tt$dropped)
+      rhs_k <- if (length(tt$keep)) paste(tt$keep, collapse = " + ") else "1"
+      fit <- tryCatch(
+        fit_lme_ar(tr, rhs_k, y = y, panel_cols = s$panel, cor_cols = s$cor,
+                   time_col = time_col, ar_order = s$ar,
+                   method = if (is.null(s$method)) "REML" else s$method),
+        error = function(e) { message(sprintf("  pli %d, %s : échec (%s)", k, m, conditionMessage(e))); NULL })
+      out[[m]] <- if (is.null(fit)) NA_real_ else
+        as.numeric(predict(fit, newdata = te, level = 0))
+    }
+    pred[[k]] <- out
+    if (verbose) cat(sprintf("  pli %2d : %d riders, %3d lignes test (%s)\n", k,
+                             length(unique(out$rider)), nrow(out),
+                             paste(unique(out$rider), collapse = ", ")))
+  }
+  pred <- do.call(rbind, pred)
+  mods <- c(names(specs), intersect(c("Moyenne_train", "Moyenne_vehicule", "Persistance"), names(pred)))
+
+  .tab <- function(dd, by = NULL) {
+    grp <- if (is.null(by)) list(tout = dd) else split(dd, dd[[by]])
+    do.call(rbind, lapply(names(grp), function(g) do.call(rbind, lapply(mods, function(m)
+      cbind(groupe = g, modele = m, .cv_metrics(grp[[g]]$y, grp[[g]][[m]], grp[[g]]$ref))))))
+  }
+  par_pli <- .tab(pred, "fold"); names(par_pli)[1] <- "fold"
+  global  <- .tab(pred)[, -1]
+  # moyenne ± écart-type entre plis (variabilité d'un paquet de riders à l'autre)
+  sd_pli  <- aggregate(cbind(MAE, RMSE, R2_oos) ~ modele, par_pli, sd)
+  names(sd_pli)[-1] <- paste0("sd_pli_", names(sd_pli)[-1])
+  global  <- merge(global, sd_pli, by = "modele", sort = FALSE)
+  global  <- global[match(mods, global$modele), ]
+  par_veh <- if (all(is.na(pred$vehicle))) NULL else .tab(pred, "vehicle")
+  if (!is.null(par_veh)) names(par_veh)[1] <- "vehicule"
+  retires <- if (length(retires)) do.call(rbind, retires) else NULL
+
+  list(pred = pred, folds = folds, par_pli = par_pli, global = global,
+       par_vehicule = par_veh, retires = retires)
+}
+
+cat("✔ Fonctions R chargées : run_linear, run_mixed_linear_panel, run_mixed_linear_panel_ar,\n  fit_mixed_nlme, print_robust_tp, diag_lme_assumptions, cv_lme_by_rider\n")

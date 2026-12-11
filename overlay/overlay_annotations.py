@@ -24,14 +24,22 @@ import cv2
 import csv
 import glob
 
+import sys
+
 import numpy as np
 
-import kalman_speed   # vitesse GPS Kalman partagée avec build_clean_dataset.py
+# Racine NEWMOB sur le path : nécessaire quand le script est lancé directement
+# (python overlay/overlay_annotations.py), où seul overlay/ est sur sys.path.
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+from speed import kalman_speed   # vitesse GPS Kalman partagée avec build_clean_dataset.py
 
 ROOT          = "/Volumes/My Passport/NEWMOB"
-ESCOOTER_DIR  = f"{ROOT}/escooter"
-CODEBOOK      = f"{ROOT}/codebookescooter"
-OUT_DIR       = f"{ROOT}/e_scooter_video_annotated"
+ESCOOTER_DIR  = f"{ROOT}/IMU/ebike"
+CODEBOOK      = f"{ROOT}/annotation/codebookebike"
+OUT_DIR       = f"{ROOT}/overlay/e_ebike_video_annotated"
 LANES_DIR     = f"{ROOT}/lanes"
 
 # Suffixes codebook : le numéro de rater est découvert dynamiquement
@@ -53,8 +61,8 @@ CALIB_SUFFIX   = "_calibration.json"            # calibration caméra (sténopé
 
 # Rendu curb : on réutilise STRICTEMENT la logique de render_corrected_lanes.py
 # (clustering, interpolation polynomiale, lissage temporel, polylines+blend).
-from curb_corrector import load_csv as load_lanes_csv, cluster_frame, MIN_CLUSTER_SIZE
-from render_corrected_lanes import (
+from lanes.curb_corrector import load_csv as load_lanes_csv, cluster_frame, MIN_CLUSTER_SIZE
+from lanes.render_corrected_lanes import (
     SideTrack, biggest_left_right, curve_keypoints,
     COLOR_LEFT, COLOR_RIGHT, LINE_THICK,
 )
@@ -84,12 +92,12 @@ BRAKE_SPEED_MIN_KMH  = 2.0    # sous ce v(t), on neutralise (bruit GPS)
 # avec h SEUL (+ augmentation warp roll/pitch et bruit h) : h est naturellement
 # robuste au tilt caméra, contrairement à cy/bottom_y.
 DISTANCE_MODEL_PATH = (
-    "/Volumes/My Passport/NEWMOB/model/saved_models/"
+    "/Volumes/My Passport/NEWMOB/distance/saved_models/"
     "distance_model_long_h_latest.joblib"
 )
 # Modèle LATÉRAL (décalage latéral du VRU, m).
 LATERAL_MODEL_PATH = (
-    "/Volumes/My Passport/NEWMOB/model/saved_models/"
+    "/Volumes/My Passport/NEWMOB/distance/saved_models/"
     "distance_model_lat_nw_latest.joblib"
 )
 # Ordre des features par défaut (cf. .meta.json) ; sera écrasé par la valeur
@@ -275,6 +283,17 @@ def find_codebook_file(clip_name, kind):
         return int(m.group(1)) if m else -1
 
     return sorted(cands, key=_rater_num)[-1]
+
+
+def find_autodet_file(clip_name, enc_csv=""):
+    """debug_autodetect du même rater que `enc_csv` (<clip>_rater<N>_debug_autodetect.csv,
+    ex. rater1 ebike sur ses propres détections), sinon le fichier commun."""
+    m = re.search(r"_rater(\d+)_", os.path.basename(enc_csv or ""))
+    if m:
+        own = os.path.join(CODEBOOK, f"{clip_name}_rater{m.group(1)}{AUTODET_SUFFIX}")
+        if os.path.exists(own):
+            return own
+    return os.path.join(CODEBOOK, f"{clip_name}{AUTODET_SUFFIX}")
 
 
 def load_enc_meta(enc_csv):
@@ -959,8 +978,8 @@ def draw_obstacle_banner(frame, zone_id):
 
 def process_clip(clip_name):
     video_in    = f"{ESCOOTER_DIR}/{clip_name}{VIDEO_SUFFIX}"
-    autodet_csv = f"{CODEBOOK}/{clip_name}{AUTODET_SUFFIX}"
     enc_csv     = find_codebook_file(clip_name, ENC_KIND)   # rater découvert dynamiquement
+    autodet_csv = find_autodet_file(clip_name, enc_csv)     # même rater que enc_csv
     obs_csv     = find_codebook_file(clip_name, OBS_KIND)
     speed_csv   = f"{ESCOOTER_DIR}/{clip_name}{SPEED_SUFFIX}"
     lanes_csv   = f"{LANES_DIR}/{clip_name}{LANES_SUFFIX}"
@@ -1071,7 +1090,7 @@ def discover_clips():
             continue
         name = re.sub(rf"_rater\d+_encounters_{ENC_KIND}\.csv$", "", base)
         name = re.sub(rf"_encounters_{ENC_KIND}\.csv$", "", name)
-        if (os.path.exists(f"{CODEBOOK}/{name}{AUTODET_SUFFIX}")
+        if (os.path.exists(find_autodet_file(name, find_codebook_file(name, ENC_KIND)))
                 and os.path.exists(f"{ESCOOTER_DIR}/{name}{VIDEO_SUFFIX}")):
             clips.add(name)
     return sorted(clips)

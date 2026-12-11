@@ -10,18 +10,27 @@ Permet de :
   - Ajouter / supprimer une zone obstacle (range de frames)
 
 Inputs (par clip <CLIP>) :
-  <ESCOOTER_DIR>/<CLIP>.mp4
-  <CODEBOOK>/<CLIP>_debug_autodetect.csv
+  <VIDEO_DIR>/<CLIP>.mp4
+  <CODEBOOK>/<CLIP>_debug_autodetect.csv      (ou <CLIP>_rater{R}_debug_autodetect.csv s'il existe)
   <CODEBOOK>/<CLIP>_rater{R}_encounters_debug_encounters.csv
   <CODEBOOK>/<CLIP>_rater{R}_encounters_obstacle_zones.csv
   <CODEBOOK>/<CLIP>_rater{R}_session.json   (optionnel, mis à jour si présent)
 
-Lecture seule :Studdying
-  <ESCOOTER_DIR>/<CLIP>_corrected_with_offset.csv  (pour vitesse GPS)
+Lecture seule :
+  <SPEED_DIR>/<CLIP>_corrected_with_offset.csv  (pour vitesse GPS)
 
 Sortie :  modifs en place avec backup *.bak du fichier modifié.
 
-Touches :
+Deux interfaces, mêmes opérations (classe ClipData) :
+  - web (défaut) : serveur local (encounters_web.py, page dans encounters_web/),
+    liste de TOUS les clips escooter + ebike (un par rater), vidéo + boîtes dans
+    le navigateur, annulation Ctrl/Cmd-Z, clip marqué « revu ».
+        python correct_encounters.py            # puis http://127.0.0.1:5056
+        python correct_encounters.py --port 8000 --no-browser
+        python correct_encounters.py --clip <CLIP>   # ouvre directement ce clip
+  - OpenCV (ancienne) : une fenêtre, un clip : --opencv --clip <CLIP>
+
+Touches (fenêtre OpenCV ; l'interface web reprend les mêmes, voir son aide) :
   ,  .            frame précédente / suivante
   ←  →            saut ±1 seconde
   ↑  ↓            saut ±5 secondes
@@ -29,7 +38,8 @@ Touches :
   G               saute à un # de frame (saisie clavier dans le terminal)
 
   A               add encounter — clic sur une bbox d'autodetect (range = tout
-                  le track) → saisie directe des 4 codes (1–9)
+                  le track) → saisie directe des codes (1–9), ordre
+                  VRU_TYPE → INTERACTION → GAIT (piétons seulement) → AGE
   D               delete encounter → numéro 1-9 à l'écran
   E               edit encounter → numéro 1-9, puis traverse les 4 codes
                   (ENTER = garde la valeur actuelle, 1-9 = change)
@@ -56,9 +66,13 @@ Touches :
   S               sauvegarder (sans quitter)
   Q               sauvegarder + quitter
 
+  Z               annule la dernière opération
+
 Usage :
-  python correct_encounters.py --clip "389t_2023-05-23 18_01_48_389t_7_32_8_28"
-  python correct_encounters.py --clip <CLIP> --rater 2
+  python correct_encounters.py                                  # web, tous les clips
+  python correct_encounters.py --opencv --clip "389t_2023-05-23 18_01_48_389t_7_32_8_28"
+  python correct_encounters.py --opencv --clip <CLIP> --rater 2
+  python correct_encounters.py --opencv --vehicle ebike --clip "339v_2023-05-10 17_59_09_339v_11_51_12_49"
 """
 
 import os
@@ -74,7 +88,7 @@ from collections import defaultdict
 
 import cv2
 
-from overlay_annotations import (
+from overlay.overlay_annotations import (
     CODE_LABELS, label_of, _open_dictreader,
     COLORS, DEFAULT_COLOR, FONT, BLACK,
     draw_speed, draw_frame_number, draw_obstacle_banner,
@@ -82,8 +96,17 @@ from overlay_annotations import (
 )
 
 ROOT         = "/Volumes/My Passport/NEWMOB"
-ESCOOTER_DIR = f"{ROOT}/escooter"
-CODEBOOK     = f"{ROOT}/codebookescooter"
+# Dossiers par véhicule (choisis avec --vehicle). VIDEO_DIR = mp4,
+# SPEED_DIR = <clip>_corrected_with_offset.csv, CODEBOOK = annotations.
+VEHICLES = {
+    "escooter": {"video": f"{ROOT}/IMU/escooter",   "speed": f"{ROOT}/IMU/escooter",
+                 "codebook": f"{ROOT}/annotation/codebookescooter"},
+    "ebike":    {"video": f"{ROOT}/IMU/ebike", "speed": f"{ROOT}/IMU/ebike",
+                 "codebook": f"{ROOT}/annotation/codebookebike"},
+}
+VIDEO_DIR = VEHICLES["escooter"]["video"]
+SPEED_DIR = VEHICLES["escooter"]["speed"]
+CODEBOOK  = VEHICLES["escooter"]["codebook"]
 
 WIN = "correct_encounters"
 
@@ -106,12 +129,36 @@ M_MERGE1   = "MERGE: clic 1er track (KEEP)"
 M_MERGE2   = "MERGE: clic 2e track (ABSORB)"
 
 
+# Même ordre que annotate_encounters.py / IRR : VRU_TYPE → INTERACTION → GAIT → AGE
+# (CONFIRM n'est pas saisi ici). GAIT n'est demandé que pour les piétons.
 CODE_STEPS = [
     ("VRU_TYPE",         "1=Pedestrian 2=Cyclist 3=E-scooter 4=OtherMMV 5=Motor 6=Animal 7=Stationary 9=Unknown"),
+    ("INTERACTION_TYPE", "1=Same-direction 2=Opposite-direction 3=Crossing 4=Stationary 9=Unknown"),
     ("VRU_GAIT",         "1=Standing 2=Walking 3=Running 9=Unknown"),
     ("VRU_AGE_GROUP",    "1=Child 2=Adult 3=Elderly 9=Unknown"),
-    ("INTERACTION_TYPE", "1=Same-direction 2=Opposite-direction 3=Crossing 4=Stationary 9=Unknown"),
 ]
+
+
+def _step_skipped(step, codes, base_vru_type=""):
+    """VRU_GAIT est sauté si le VRU_TYPE effectif (saisi, sinon existant) ≠ 1."""
+    if CODE_STEPS[step][0] != "VRU_GAIT":
+        return False
+    vt = codes.get("VRU_TYPE", base_vru_type)
+    return str(vt).strip() != "1"
+
+
+def _next_step(step, codes, base_vru_type=""):
+    step += 1
+    while step < len(CODE_STEPS) and _step_skipped(step, codes, base_vru_type):
+        step += 1
+    return step
+
+
+def _prev_step(step, codes, base_vru_type=""):
+    step -= 1
+    while step > 0 and _step_skipped(step, codes, base_vru_type):
+        step -= 1
+    return step
 
 
 # ── I/O helpers ──────────────────────────────────────────────────────────────
@@ -123,15 +170,42 @@ def detect_rater(clip):
     return None
 
 
-def derive_paths(clip, rater):
+def autodetect_path(cb, clip, rater):
+    """debug_autodetect propre au rater (<clip>_rater{R}_debug_autodetect.csv,
+    ex. rater1 ebike sur ses propres détections) sinon le fichier commun."""
+    own = f"{cb}/{clip}_rater{rater}_debug_autodetect.csv"
+    return own if os.path.exists(own) else f"{cb}/{clip}_debug_autodetect.csv"
+
+
+def derive_paths(clip, rater, vehicle=None):
+    """vehicle=None → dossiers globaux (choisis par --vehicle)."""
+    if vehicle:
+        vd, sd, cb = (VEHICLES[vehicle][k] for k in ("video", "speed", "codebook"))
+    else:
+        vd, sd, cb = VIDEO_DIR, SPEED_DIR, CODEBOOK
     return {
-        "video":   f"{ESCOOTER_DIR}/{clip}.mp4",
-        "speed":   f"{ESCOOTER_DIR}/{clip}_corrected_with_offset.csv",
-        "auto":    f"{CODEBOOK}/{clip}_debug_autodetect.csv",
-        "enc":     f"{CODEBOOK}/{clip}_rater{rater}_encounters_debug_encounters.csv",
-        "obs":     f"{CODEBOOK}/{clip}_rater{rater}_encounters_obstacle_zones.csv",
-        "session": f"{CODEBOOK}/{clip}_rater{rater}_session.json",
+        "video":   f"{vd}/{clip}.mp4",
+        "speed":   f"{sd}/{clip}_corrected_with_offset.csv",
+        "auto":    autodetect_path(cb, clip, rater),
+        "enc":     f"{cb}/{clip}_rater{rater}_encounters_debug_encounters.csv",
+        "obs":     f"{cb}/{clip}_rater{rater}_encounters_obstacle_zones.csv",
+        "session": f"{cb}/{clip}_rater{rater}_session.json",
     }
+
+
+def discover_clips():
+    """Tous les (vehicle, clip, rater) qui ont un CSV d'encounters, tous véhicules."""
+    out = []
+    suffix = "_encounters_debug_encounters.csv"
+    for vehicle, d in VEHICLES.items():
+        for path in glob.glob(f"{glob.escape(d['codebook'])}/*_rater[12]{suffix}"):
+            name = os.path.basename(path)
+            if name.startswith("._"):
+                continue
+            stem = name[: -len(suffix)]            # <clip>_rater{R}
+            clip, rater = stem[:-len("_rater1")], int(stem[-1])
+            out.append((vehicle, clip, rater))
+    return sorted(out)
 
 
 def load_csv_as_dicts(path):
@@ -496,22 +570,33 @@ def update_session_json(path, encounters, zones):
 
 
 # ── Application principale ───────────────────────────────────────────────────
-class Corrector:
-    def __init__(self, clip, rater):
+class ClipData:
+    """Données d'un clip (encounters, obstacles, tracks autodetect, vitesse) et
+    toutes les opérations de correction, sans interface. Utilisé par la fenêtre
+    OpenCV (Corrector) et par l'interface web (encounters_web.py)."""
+
+    UNDO_MAX = 50
+
+    def __init__(self, clip, rater, vehicle=None):
         self.clip = clip
         self.rater = rater
-        self.paths = derive_paths(clip, rater)
+        self.vehicle = vehicle
+        self.paths = derive_paths(clip, rater, vehicle)
 
-        # Vidéo
-        self.cap = cv2.VideoCapture(self.paths["video"])
-        if not self.cap.isOpened():
-            raise SystemExit(f"Vidéo illisible: {self.paths['video']}")
-        self.fps   = self.cap.get(cv2.CAP_PROP_FPS) or 30.0
-        self.total = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        self.w     = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        self.h     = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        # Métadonnées vidéo (fps, nb frames, taille)
+        cap = cv2.VideoCapture(self.paths["video"])
+        self.video_ok = cap.isOpened()
+        self.fps   = (cap.get(cv2.CAP_PROP_FPS) if self.video_ok else 0) or 30.0
+        self.total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if self.video_ok else 0
+        self.w     = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) if self.video_ok else 1920
+        self.h     = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) if self.video_ok else 1080
+        cap.release()
 
-        # Données
+        self.dirty = False
+        self.undo_stack = []      # [(libellé, snapshot)]
+        self._load()
+
+    def _load(self):
         self.enc_header, self.encounters, self.enc_delim = load_csv_as_dicts(self.paths["enc"])
         self.obs_header, self.zones,      self.obs_delim = load_obstacles(self.paths["obs"])
         if self.obs_header is None:
@@ -522,51 +607,172 @@ class Corrector:
          self.auto_header, self.auto_delim,
          self.auto_yolo_rows, auto_manual_ids) = load_autodetect_bbox(self.paths["auto"])
         self.speed_by_frame = load_speed_by_frame(self.paths["speed"])
-
-        # État UI
-        self.frame_idx = 0
-        self.cur_frame = None
-        self.playing = False
-        self.dirty = False
-        self.mode = M_BROWSE
-
-        # Buffers d'édition
-        self.add_track = None
-        self.add_f0 = None
-        self.add_f1 = None
-        self.add_codes = {}
-        self.add_step = 0          # 0..3 dans CODE_STEPS
-        self.obs_f0 = None
-
-        # Cycle "del" — liste figée des indices au moment où on entre en mode delete
-        self.del_targets = []
-
-        # Édition en place
-        self.edit_target_idx = None
-        self.edit_codes = {}
-        self.edit_step  = 0
-
-        # Merge tracks
-        self.merge_keep_tid = None
-
-        # Manual track buffers
-        # IDs détectés à l'init (user_type_yolo == 'manual' dans l'autodetect)
+        # IDs détectés au chargement (user_type_yolo == 'manual' dans l'autodetect)
         self.manual_track_ids = set(auto_manual_ids)
-        self.manual_keyframes = []          # [(frame, (x1,y1,x2,y2))] pour le track en cours
-        self.manual_track_id = None         # id du track en cours de saisie
-        self.drag_start = None
-        self.drag_current = None
+        if not self.total and self.auto_by_frame:
+            self.total = max(self.auto_by_frame) + 1
 
-        # Mouse
-        self.last_click = None  # (x, y) en coord image
+    def reload(self):
+        """Abandonne les modifs en mémoire et relit les fichiers."""
+        self._load()
+        self.dirty = False
+        self.undo_stack = []
 
-        cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(WIN, min(1600, self.w), min(900, self.h))
-        cv2.setMouseCallback(WIN, self._on_mouse)
+    # — annulation —
+    def _snapshot(self):
+        """Copie de l'état modifiable. Les tuples des tracks sont immuables : des
+        copies superficielles suffisent ; dans auto_yolo_rows seul track_id change
+        (merge), on garde donc la liste et les track_id d'origine."""
+        return {
+            "encounters": [dict(e) for e in self.encounters],
+            "zones": [dict(z) for z in self.zones],
+            "manual": set(self.manual_track_ids),
+            "by_track": {t: dict(d) for t, d in self.auto_by_track.items()},
+            "by_frame": {f: list(l) for f, l in self.auto_by_frame.items()},
+            "rows": list(self.auto_yolo_rows),
+            "row_tids": [r.get("track_id") for r in self.auto_yolo_rows],
+        }
 
-        self._read_frame_at(0)
+    def push_undo(self, label):
+        self.undo_stack.append((label, self._snapshot()))
+        del self.undo_stack[:-self.UNDO_MAX]
 
-    # — autodetect (avec manual rows mergés) I/O —
+    def undo(self):
+        """Annule la dernière opération. Renvoie son libellé (None si rien)."""
+        if not self.undo_stack:
+            return None
+        label, s = self.undo_stack.pop()
+        self.encounters = s["encounters"]
+        self.zones = s["zones"]
+        self.manual_track_ids = s["manual"]
+        self.auto_by_track = defaultdict(dict, s["by_track"])
+        self.auto_by_frame = defaultdict(list, s["by_frame"])
+        for r, t in zip(s["rows"], s["row_tids"]):
+            r["track_id"] = t
+        self.auto_yolo_rows = s["rows"]
+        self.dirty = True
+        return label
+
+    # — opérations (indices = position dans self.encounters / self.zones) —
+    def add_encounter(self, track_id, f0, f1, codes):
+        new = make_encounter_row(self.enc_header, self.clip, self.rater,
+                                 track_id, f0, f1, codes, self.fps)
+        new["EVENT_ID"]         = next_event_id(self.clip, self.rater, self.encounters)
+        new["CODING_START_TS"]  = datetime.datetime.now().isoformat()
+        new["CODING_END_TS"]    = new["CODING_START_TS"]
+        self.encounters.append(new)
+        self.dirty = True
+        print(f"[+] encounter ajouté: track={track_id} frames={f0}-{f1} "
+              f"VRU={codes.get('VRU_TYPE')} INT={codes.get('INTERACTION_TYPE')} "
+              f"GAIT={codes.get('VRU_GAIT')} AGE={codes.get('VRU_AGE_GROUP')}")
+        return new
+
+    def add_encounter_for_track(self, track_id, codes):
+        """Ajoute un encounter couvrant tout le track (comme la touche A)."""
+        frames = sorted(self.auto_by_track.get(track_id, {}).keys())
+        if not frames:
+            raise ValueError(f"track {track_id} sans frames dans autodetect")
+        return self.add_encounter(track_id, frames[0], frames[-1], codes)
+
+    def delete_encounter(self, idx):
+        removed = self.encounters.pop(idx)
+        self.dirty = True
+        print(f"[-] encounter retiré: {removed.get('EVENT_ID', '?')} "
+              f"track={removed.get('PRIMARY_TRACK_ID')} "
+              f"frames={removed.get('FRAME_START')}-{removed.get('FRAME_END')}")
+        return removed
+
+    def edit_encounter(self, idx, codes, f0=None, f1=None):
+        """Change les codes (et éventuellement la plage de frames) d'un encounter."""
+        e = self.encounters[idx]
+        changes = []
+        upd = {k: str(v) for k, v in codes.items()}
+        if f0 is not None and f1 is not None:
+            f0, f1 = sorted((int(f0), int(f1)))
+            upd["FRAME_START"], upd["FRAME_END"] = str(f0), str(f1)
+            upd["DURATION_S"] = f"{(f1 - f0 + 1) / max(self.fps, 1e-6):.3f}"
+        for k, new in upd.items():
+            old = (e.get(k) or "").strip()
+            if old != new:
+                changes.append(f"{k}:{old}->{new}")
+                e[k] = new
+        e["CODING_END_TS"] = datetime.datetime.now().isoformat()
+        self.dirty = True
+        if changes:
+            print(f"[~] enc {e.get('EVENT_ID', '?')} édité — " + " ".join(changes))
+        else:
+            print(f"[=] enc {e.get('EVENT_ID', '?')} : aucune modif")
+        return changes
+
+    def unlink_encounter(self, idx):
+        e = self.encounters[idx]
+        old = (e.get("LINKED_TRACKS") or "").strip()
+        if not old:
+            print(f"[=] {e.get('EVENT_ID', '?')} : aucun LINKED_TRACKS")
+            return False
+        e["LINKED_TRACKS"] = ""
+        e["CODING_END_TS"] = datetime.datetime.now().isoformat()
+        self.dirty = True
+        print(f"[~] {e.get('EVENT_ID', '?')} : LINKED_TRACKS={old!r} → vidé")
+        return True
+
+    def add_obstacle(self, f0, f1):
+        f0, f1 = sorted((int(f0), int(f1)))
+        zid = next_obstacle_id(self.zones)
+        row = make_obstacle_row(self.obs_header, self.clip, f0, f1, self.fps)
+        row["ZONE_ID"] = zid
+        self.zones.append(row)
+        self.dirty = True
+        print(f"[+] obstacle ajouté {zid}: frames={f0}-{f1}")
+        return row
+
+    def delete_obstacle(self, idx):
+        rm = self.zones.pop(idx)
+        self.dirty = True
+        print(f"[-] obstacle retiré: {rm.get('ZONE_ID')} "
+              f"frames={rm.get('FRAME_START')}-{rm.get('FRAME_END')}")
+        return rm
+
+    def create_manual_track(self, keyframes):
+        """keyframes = [(frame, (x1,y1,x2,y2)), ...] → interpole linéairement
+        entre keyframes et crée un track manuel. Renvoie (tid, f_min, f_max)."""
+        kfs = sorted((int(f), tuple(int(round(v)) for v in b)) for f, b in keyframes)
+        if not kfs:
+            raise ValueError("aucune keyframe")
+        tid = self._next_manual_track_id()
+        self.manual_track_ids.add(tid)
+        f_min, f_max = kfs[0][0], kfs[-1][0]
+        for fr in range(f_min, f_max + 1):
+            left = right = None
+            for k in kfs:
+                if k[0] <= fr:
+                    left = k
+                if k[0] >= fr and right is None:
+                    right = k
+            if left is None: left = right
+            if right is None: right = left
+            if left[0] == right[0]:
+                bb = left[1]
+            else:
+                t = (fr - left[0]) / (right[0] - left[0])
+                bb = tuple(int(round(left[1][i] + t * (right[1][i] - left[1][i])))
+                           for i in range(4))
+            x1, y1, x2, y2 = bb
+            fx = (x1 + x2) / 2.0
+            fy = float(y2)
+            bh = float(y2 - y1)
+            # bbox d'affichage normalisée (aspect 0.45, comme YOLO via foot/bh)
+            # → ce que tu vois après finalize = ce qui sera réaffiché après reload.
+            bw_disp = bh * 0.45
+            x1d = int(round(fx - bw_disp / 2))
+            x2d = int(round(fx + bw_disp / 2))
+            self.auto_by_track[tid][fr] = (fx, fy, bh, "manual")
+            self.auto_by_frame[fr].append((tid, x1d, y1, x2d, y2, "manual"))
+        self.dirty = True
+        print(f"  → manual track {tid} créé : {len(kfs)} keyframes, "
+              f"{f_max - f_min + 1} frames interpolées [{f_min}..{f_max}]")
+        return tid, f_min, f_max
+
     def _autodet_row_for_manual(self, tid, fr, fx, fy, bh):
         """Construit une ligne au format autodetect pour un track manuel."""
         row = {k: "" for k in (self.auto_header or [])}
@@ -612,89 +818,6 @@ class Corrector:
             if tid not in self.manual_track_ids and tid not in self.auto_by_track:
                 return tid
             n += 1
-
-    # — frame management —
-    def _read_frame_at(self, idx):
-        idx = max(0, min(self.total - 1, idx))
-        if idx != self.frame_idx + 1:
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-        ok, fr = self.cap.read()
-        if not ok:
-            return
-        self.frame_idx = idx
-        self.cur_frame = fr
-
-    def _step(self, delta):
-        self._read_frame_at(self.frame_idx + delta)
-
-    # — mouse —
-    def _on_mouse(self, ev, x, y, flags, _):
-        if self.mode == M_MANUAL:
-            if ev == cv2.EVENT_LBUTTONDOWN:
-                self.drag_start = (x, y)
-                self.drag_current = (x, y)
-            elif ev == cv2.EVENT_MOUSEMOVE and self.drag_start is not None:
-                self.drag_current = (x, y)
-            elif ev == cv2.EVENT_LBUTTONUP and self.drag_start is not None:
-                x0, y0 = self.drag_start
-                x1, x2 = sorted((x0, x))
-                y1, y2 = sorted((y0, y))
-                self.drag_start = None
-                self.drag_current = None
-                if x2 - x1 >= 5 and y2 - y1 >= 5:
-                    self.manual_keyframes = [(f, b) for f, b in self.manual_keyframes
-                                             if f != self.frame_idx]
-                    self.manual_keyframes.append((self.frame_idx, (x1, y1, x2, y2)))
-                    self.manual_keyframes.sort(key=lambda kf: kf[0])
-                    print(f"  + keyframe @ {self.frame_idx}: ({x1},{y1})-({x2},{y2}) "
-                          f"[{len(self.manual_keyframes)} keyframes]")
-            elif ev == cv2.EVENT_RBUTTONDOWN:
-                before = len(self.manual_keyframes)
-                self.manual_keyframes = [(f, b) for f, b in self.manual_keyframes
-                                         if f != self.frame_idx]
-                if len(self.manual_keyframes) < before:
-                    print(f"  - keyframe @ {self.frame_idx} retirée")
-            return
-
-        if ev == cv2.EVENT_LBUTTONDOWN:
-            self.last_click = (x, y)
-
-    # — modes / actions —
-    def _enter_mode(self, mode):
-        self.mode = mode
-        self.last_click = None
-
-    def _reset_add(self):
-        self.add_track = None
-        self.add_f0 = None
-        self.add_f1 = None
-        self.add_codes = {}
-        self.add_step = 0
-
-    def _apply_add(self):
-        codes = self.add_codes
-        new = make_encounter_row(self.enc_header, self.clip, self.rater,
-                                 self.add_track, self.add_f0, self.add_f1, codes, self.fps)
-        new["EVENT_ID"]         = next_event_id(self.clip, self.rater, self.encounters)
-        new["CODING_START_TS"]  = datetime.datetime.now().isoformat()
-        new["CODING_END_TS"]    = new["CODING_START_TS"]
-        self.encounters.append(new)
-        self.dirty = True
-        print(f"[+] encounter ajouté: track={self.add_track} frames={self.add_f0}-{self.add_f1} "
-              f"VRU={codes.get('VRU_TYPE')} INT={codes.get('INTERACTION_TYPE')} "
-              f"GAIT={codes.get('VRU_GAIT')} AGE={codes.get('VRU_AGE_GROUP')}")
-        self._reset_add()
-
-    def _apply_delete_enc(self, n):
-        """n = 1-based index dans self.del_targets (snapshot de la frame courante)."""
-        if not (1 <= n <= len(self.del_targets)):
-            return
-        global_idx = self.del_targets[n - 1]
-        removed = self.encounters.pop(global_idx)
-        self.dirty = True
-        print(f"[-] encounter retiré: {removed.get('EVENT_ID', '?')} "
-              f"track={removed.get('PRIMARY_TRACK_ID')} "
-              f"frames={removed.get('FRAME_START')}-{removed.get('FRAME_END')}")
 
     def _consolidate_encounters_for_track(self, tid):
         """Fusionne les encounters confirmés sur `tid` ayant strictement
@@ -869,126 +992,6 @@ class Corrector:
             print(f"[merge] ⚠ {leftover} occurrences de {absorb_tid} non remappées — bug ?")
         return True
 
-    def _apply_unlink(self, n):
-        if not (1 <= n <= len(self.del_targets)):
-            return
-        gi = self.del_targets[n - 1]
-        e = self.encounters[gi]
-        old = (e.get("LINKED_TRACKS") or "").strip()
-        if not old:
-            print(f"[=] {e.get('EVENT_ID', '?')} : aucun LINKED_TRACKS"); return
-        e["LINKED_TRACKS"] = ""
-        e["CODING_END_TS"] = datetime.datetime.now().isoformat()
-        self.dirty = True
-        print(f"[~] {e.get('EVENT_ID', '?')} : LINKED_TRACKS={old!r} → vidé")
-
-    def _apply_edit(self):
-        """Applique edit_codes au encounter ciblé."""
-        if self.edit_target_idx is None:
-            return
-        e = self.encounters[self.edit_target_idx]
-        changes = []
-        for k, v in self.edit_codes.items():
-            old = (e.get(k) or "").strip()
-            new = str(v)
-            if old != new:
-                changes.append(f"{k}:{old}->{new}")
-                e[k] = new
-        e["CODING_END_TS"] = datetime.datetime.now().isoformat()
-        self.dirty = True
-        if changes:
-            print(f"[~] enc {e.get('EVENT_ID', '?')} édité — " + " ".join(changes))
-        else:
-            print(f"[=] enc {e.get('EVENT_ID', '?')} : aucune modif")
-        self.edit_target_idx = None
-        self.edit_codes = {}
-        self.edit_step = 0
-
-    def _apply_delete_obs(self, n):
-        if not (1 <= n <= len(self.del_targets)):
-            return
-        gi = self.del_targets[n - 1]
-        rm = self.zones.pop(gi)
-        self.dirty = True
-        print(f"[-] obstacle retiré: {rm.get('ZONE_ID')} "
-              f"frames={rm.get('FRAME_START')}-{rm.get('FRAME_END')}")
-
-    def _finalize_manual(self):
-        """Interpole linéairement entre keyframes et crée le track manuel."""
-        if not self.manual_keyframes:
-            print("[!] aucune keyframe — annule")
-            self._reset_manual()
-            self._enter_mode(M_BROWSE)
-            return False
-        kfs = sorted(self.manual_keyframes)
-        tid = self._next_manual_track_id()
-        self.manual_track_id = tid
-        self.manual_track_ids.add(tid)
-
-        f_min = kfs[0][0]
-        f_max = kfs[-1][0]
-
-        # Pour chaque frame [f_min..f_max], interpole entre les 2 KFs encadrantes
-        for fr in range(f_min, f_max + 1):
-            # find left/right keyframe
-            left = right = None
-            for k in kfs:
-                if k[0] <= fr:
-                    left = k
-                if k[0] >= fr and right is None:
-                    right = k
-            if left is None: left = right
-            if right is None: right = left
-            if left[0] == right[0]:
-                bb = left[1]
-            else:
-                t = (fr - left[0]) / (right[0] - left[0])
-                bb = tuple(int(round(left[1][i] + t * (right[1][i] - left[1][i])))
-                           for i in range(4))
-            x1, y1, x2, y2 = bb
-            fx = (x1 + x2) / 2.0
-            fy = float(y2)
-            bh = float(y2 - y1)
-            # bbox d'affichage normalisée (aspect 0.45, comme YOLO via foot/bh)
-            # → ce que tu vois après finalize = ce qui sera réaffiché après reload.
-            bw_disp = bh * 0.45
-            x1d = int(round(fx - bw_disp / 2))
-            x2d = int(round(fx + bw_disp / 2))
-            self.auto_by_track[tid][fr] = (fx, fy, bh, "manual")
-            self.auto_by_frame[fr].append((tid, x1d, y1, x2d, y2, "manual"))
-
-        n_kf = len(kfs)
-        n_frames = f_max - f_min + 1
-        print(f"  → manual track {tid} créé : {n_kf} keyframes, "
-              f"{n_frames} frames interpolées [{f_min}..{f_max}]")
-
-        # Pré-remplit l'encounter pour ce track et passe à la saisie codes
-        self.add_track = tid
-        self.add_f0 = f_min
-        self.add_f1 = f_max
-        self.add_step = 0
-        self.add_codes = {}
-        self._reset_manual()
-        self.dirty = True
-        self._enter_mode(M_ADD_CODE)
-        return True
-
-    def _reset_manual(self):
-        self.manual_keyframes = []
-        self.manual_track_id = None
-        self.drag_start = None
-        self.drag_current = None
-
-    def _apply_obs(self):
-        zid = next_obstacle_id(self.zones)
-        row = make_obstacle_row(self.obs_header, self.clip,
-                                self.obs_f0, self.frame_idx, self.fps)
-        row["ZONE_ID"] = zid
-        self.zones.append(row)
-        self.dirty = True
-        print(f"[+] obstacle ajouté {zid}: frames={self.obs_f0}-{self.frame_idx}")
-        self.obs_f0 = None
-
     def _trim_encounters_to_tracks(self):
         """Resserre chaque encounter à [min(track_frames), max(track_frames)]
         de son PRIMARY_TRACK_ID. Évite les bords 'no bbox' / extrapolés."""
@@ -1017,7 +1020,6 @@ class Corrector:
                 n += 1
         return n
 
-    # — saving —
     def save(self):
         n_trim = self._trim_encounters_to_tracks()
         write_csv(self.paths["enc"], self.enc_header, self.encounters, self.enc_delim)
@@ -1033,6 +1035,190 @@ class Corrector:
             bits.append(os.path.basename(self.paths['session']))
         print(f"[OK] sauvegardé : {', '.join(bits)}"
               + (f"  ({n_trim} encounter(s) trim)" if n_trim else ""))
+
+
+class Corrector(ClipData):
+    """Fenêtre OpenCV (ancienne interface, --opencv)."""
+
+    def __init__(self, clip, rater, vehicle=None):
+        super().__init__(clip, rater, vehicle)
+        if not self.video_ok:
+            raise SystemExit(f"Vidéo illisible: {self.paths['video']}")
+        self.cap = cv2.VideoCapture(self.paths["video"])
+
+        # État UI
+        self.frame_idx = 0
+        self.cur_frame = None
+        self.playing = False
+        self.mode = M_BROWSE
+        self.pending_manual = False   # track manuel créé, encounter pas encore codé
+
+        # Buffers d'édition
+        self.add_track = None
+        self.add_f0 = None
+        self.add_f1 = None
+        self.add_codes = {}
+        self.add_step = 0          # 0..3 dans CODE_STEPS
+        self.obs_f0 = None
+
+        # Cycle "del" — liste figée des indices au moment où on entre en mode delete
+        self.del_targets = []
+
+        # Édition en place
+        self.edit_target_idx = None
+        self.edit_codes = {}
+        self.edit_step  = 0
+
+        # Merge tracks
+        self.merge_keep_tid = None
+
+        # Manual track buffers
+        self.manual_keyframes = []          # [(frame, (x1,y1,x2,y2))] pour le track en cours
+        self.manual_track_id = None         # id du track en cours de saisie
+        self.drag_start = None
+        self.drag_current = None
+
+        # Mouse
+        self.last_click = None  # (x, y) en coord image
+
+        cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(WIN, min(1600, self.w), min(900, self.h))
+        cv2.setMouseCallback(WIN, self._on_mouse)
+
+        self._read_frame_at(0)
+
+    # — frame management —
+    def _read_frame_at(self, idx):
+        idx = max(0, min(self.total - 1, idx))
+        if idx != self.frame_idx + 1:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, fr = self.cap.read()
+        if not ok:
+            return
+        self.frame_idx = idx
+        self.cur_frame = fr
+
+    def _step(self, delta):
+        self._read_frame_at(self.frame_idx + delta)
+
+    # — mouse —
+    def _on_mouse(self, ev, x, y, flags, _):
+        if self.mode == M_MANUAL:
+            if ev == cv2.EVENT_LBUTTONDOWN:
+                self.drag_start = (x, y)
+                self.drag_current = (x, y)
+            elif ev == cv2.EVENT_MOUSEMOVE and self.drag_start is not None:
+                self.drag_current = (x, y)
+            elif ev == cv2.EVENT_LBUTTONUP and self.drag_start is not None:
+                x0, y0 = self.drag_start
+                x1, x2 = sorted((x0, x))
+                y1, y2 = sorted((y0, y))
+                self.drag_start = None
+                self.drag_current = None
+                if x2 - x1 >= 5 and y2 - y1 >= 5:
+                    self.manual_keyframes = [(f, b) for f, b in self.manual_keyframes
+                                             if f != self.frame_idx]
+                    self.manual_keyframes.append((self.frame_idx, (x1, y1, x2, y2)))
+                    self.manual_keyframes.sort(key=lambda kf: kf[0])
+                    print(f"  + keyframe @ {self.frame_idx}: ({x1},{y1})-({x2},{y2}) "
+                          f"[{len(self.manual_keyframes)} keyframes]")
+            elif ev == cv2.EVENT_RBUTTONDOWN:
+                before = len(self.manual_keyframes)
+                self.manual_keyframes = [(f, b) for f, b in self.manual_keyframes
+                                         if f != self.frame_idx]
+                if len(self.manual_keyframes) < before:
+                    print(f"  - keyframe @ {self.frame_idx} retirée")
+            return
+
+        if ev == cv2.EVENT_LBUTTONDOWN:
+            self.last_click = (x, y)
+
+    # — modes / actions —
+    def _enter_mode(self, mode):
+        self.mode = mode
+        self.last_click = None
+
+    def _reset_add(self):
+        self.add_track = None
+        self.add_f0 = None
+        self.add_f1 = None
+        self.add_codes = {}
+        self.add_step = 0
+        self.pending_manual = False
+
+    def _apply_add(self):
+        if not self.pending_manual:
+            self.push_undo("ajout encounter")
+        self.add_encounter(self.add_track, self.add_f0, self.add_f1, self.add_codes)
+        self._reset_add()
+
+    def _apply_delete_enc(self, n):
+        """n = 1-based index dans self.del_targets (snapshot de la frame courante)."""
+        if not (1 <= n <= len(self.del_targets)):
+            return
+        self.push_undo("suppression encounter")
+        self.delete_encounter(self.del_targets[n - 1])
+
+    def _apply_merge_ui(self, keep_tid, absorb_tid):
+        self.push_undo("join tracks")
+        if not self._apply_merge(keep_tid, absorb_tid):
+            self.undo_stack.pop()
+
+    def _apply_unlink(self, n):
+        if not (1 <= n <= len(self.del_targets)):
+            return
+        self.push_undo("unlink")
+        if not self.unlink_encounter(self.del_targets[n - 1]):
+            self.undo_stack.pop()
+
+    def _apply_edit(self):
+        """Applique edit_codes au encounter ciblé."""
+        if self.edit_target_idx is None:
+            return
+        self.push_undo("édition encounter")
+        self.edit_encounter(self.edit_target_idx, self.edit_codes)
+        self.edit_target_idx = None
+        self.edit_codes = {}
+        self.edit_step = 0
+
+    def _apply_delete_obs(self, n):
+        if not (1 <= n <= len(self.del_targets)):
+            return
+        self.push_undo("suppression obstacle")
+        self.delete_obstacle(self.del_targets[n - 1])
+
+    def _finalize_manual(self):
+        """Interpole linéairement entre keyframes et crée le track manuel."""
+        if not self.manual_keyframes:
+            print("[!] aucune keyframe — annule")
+            self._reset_manual()
+            self._enter_mode(M_BROWSE)
+            return False
+        # un seul pas d'annulation pour track manuel + encounter
+        self.push_undo("track manuel")
+        self.pending_manual = True
+        tid, f_min, f_max = self.create_manual_track(self.manual_keyframes)
+
+        # Pré-remplit l'encounter pour ce track et passe à la saisie codes
+        self.add_track = tid
+        self.add_f0 = f_min
+        self.add_f1 = f_max
+        self.add_step = 0
+        self.add_codes = {}
+        self._reset_manual()
+        self._enter_mode(M_ADD_CODE)
+        return True
+
+    def _reset_manual(self):
+        self.manual_keyframes = []
+        self.manual_track_id = None
+        self.drag_start = None
+        self.drag_current = None
+
+    def _apply_obs(self):
+        self.push_undo("ajout obstacle")
+        self.add_obstacle(self.obs_f0, self.frame_idx)
+        self.obs_f0 = None
 
     # — manual rendering helper —
     def _draw_manual_overlay(self, frame):
@@ -1130,7 +1316,7 @@ class Corrector:
                 elif tid == self.merge_keep_tid:
                     print(f"[!] {tid} = même track, pas de merge")
                 else:
-                    self._apply_merge(self.merge_keep_tid, tid)
+                    self._apply_merge_ui(self.merge_keep_tid, tid)
                     self.merge_keep_tid = None
                     self._enter_mode(M_BROWSE)
                 continue
@@ -1168,7 +1354,7 @@ class Corrector:
     def _compose_status(self):
         """Renvoie (status_text, [hud_lines], hint_extra) selon le mode."""
         common = ("  A=add  D=del  E=edit  J=join  M=manual  U=unlink  "
-                  "O=obstacle  X=del-obs  S=save  Q=quit  ESC=cancel")
+                  "O=obstacle  X=del-obs  Z=undo  S=save  Q=quit  ESC=cancel")
         if self.mode == M_BROWSE:
             enc_here = encounter_at_frame(self.encounters, self.frame_idx)
             obs_here = obstacle_at_frame(self.zones,    self.frame_idx)
@@ -1295,13 +1481,13 @@ class Corrector:
                 field, _ = CODE_STEPS[self.add_step]
                 if field not in self.add_codes:
                     self.add_codes[field] = 9
-                self.add_step += 1
+                self.add_step = _next_step(self.add_step, self.add_codes)
                 if self.add_step >= len(CODE_STEPS):
                     self._apply_add()
                     self._enter_mode(M_BROWSE)
                 return True
             if key in BACK and self.add_step > 0:
-                self.add_step -= 1
+                self.add_step = _prev_step(self.add_step, self.add_codes)
                 f, _ = CODE_STEPS[self.add_step]
                 self.add_codes.pop(f, None)
                 return True
@@ -1360,15 +1546,17 @@ class Corrector:
                 self._enter_mode(M_BROWSE); return True
             if key in ENTER:
                 # passe au champ suivant (sans changement si rien tapé)
-                self.edit_step += 1
+                base_vt = (self.encounters[self.edit_target_idx].get("VRU_TYPE") or "").strip()
+                self.edit_step = _next_step(self.edit_step, self.edit_codes, base_vt)
                 if self.edit_step >= len(CODE_STEPS):
                     self._apply_edit()
                     self._enter_mode(M_BROWSE)
                 return True
             if key in BACK and self.edit_step > 0:
-                f, _ = CODE_STEPS[self.edit_step - 1]
+                base_vt = (self.encounters[self.edit_target_idx].get("VRU_TYPE") or "").strip()
+                self.edit_step = _prev_step(self.edit_step, self.edit_codes, base_vt)
+                f, _ = CODE_STEPS[self.edit_step]
                 self.edit_codes.pop(f, None)
-                self.edit_step -= 1
                 return True
             if 48 <= key <= 57:
                 v = key - 48
@@ -1442,6 +1630,10 @@ class Corrector:
             return False
         if key in (ord('S'), ord('s')):
             self.save(); return True
+        if key in (ord('Z'), ord('z')):
+            lbl = self.undo()
+            print(f"[undo] {lbl}" if lbl else "[!] rien à annuler")
+            return True
 
         if key in (ord('A'), ord('a')):
             self._reset_add()
@@ -1549,16 +1741,43 @@ class Corrector:
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--clip", required=True, help="nom du clip (sans extension)")
+    p = argparse.ArgumentParser(
+        description="Correction des encounters : interface web locale (défaut) "
+                    "ou fenêtre OpenCV (--opencv --clip ...).")
+    p.add_argument("--clip", default=None,
+                   help="nom du clip (sans extension) ; web : clip ouvert au démarrage")
     p.add_argument("--rater", type=int, default=None,
                    help="rater id 1 ou 2 (auto-détecté si absent)")
+    p.add_argument("--vehicle", choices=sorted(VEHICLES), default="escooter",
+                   help="jeu de dossiers vidéo/vitesse/codebook (défaut: escooter)")
+    p.add_argument("--opencv", action="store_true",
+                   help="ancienne interface : fenêtre OpenCV sur un seul clip (--clip requis)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=5056)
+    p.add_argument("--no-browser", action="store_true",
+                   help="ne pas ouvrir le navigateur au démarrage")
     args = p.parse_args()
 
-    rater = args.rater or detect_rater(args.clip)
-    if rater is None:
-        sys.exit(f"Aucun rater{{1,2}} encounters CSV trouvé pour {args.clip}")
+    global VIDEO_DIR, SPEED_DIR, CODEBOOK
+    VIDEO_DIR = VEHICLES[args.vehicle]["video"]
+    SPEED_DIR = VEHICLES[args.vehicle]["speed"]
+    CODEBOOK  = VEHICLES[args.vehicle]["codebook"]
 
+    rater = None
+    if args.clip:
+        rater = args.rater or detect_rater(args.clip)
+        if rater is None:
+            sys.exit(f"Aucun rater{{1,2}} encounters CSV trouvé pour {args.clip}")
+
+    if not args.opencv:
+        import encounters_web
+        encounters_web.serve(args.host, args.port,
+                             start=(args.vehicle, args.clip, rater) if args.clip else None,
+                             open_browser=not args.no_browser)
+        return
+
+    if not args.clip:
+        sys.exit("--opencv demande --clip")
     paths = derive_paths(args.clip, rater)
     for k, v in paths.items():
         if not os.path.exists(v) and k not in ("session", "obs", "speed"):

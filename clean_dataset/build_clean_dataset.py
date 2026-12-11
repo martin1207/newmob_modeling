@@ -1,8 +1,17 @@
 """
 build_clean_dataset.py
 ─────────────────────────────────────────────────────────────────────────────
-Génère un dataset propre à partir des fichiers debug_encounters + IMU
-(e-scooter), enrichi de :
+Génère un dataset propre à partir des fichiers debug_encounters + IMU, pour
+l'e-scooter ET l'ebike (VAE), dans un seul fichier distingué par la colonne
+`vehicle` ('escooter' / 'ebike'). Dossiers par véhicule : dict VEHICLES.
+  python build_clean_dataset.py                  # les deux (défaut)
+  python build_clean_dataset.py --vehicle ebike  # un seul
+⚠ Les trajets ebike sont hors du réseau road_with_slope.geojson : largeur de
+  route, environment_type, slope_signed_pct, slope_pct_max et elev_mean_m y
+  sont NaN (slope_local_pct et turn_label, issus du GPS, restent calculés).
+⚠ Pour un trajet codé par deux raters, rencontres, autodetect, obstacles et
+  contexte de session viennent tous du rater retenu (rater2 > rater1).
+Enrichi de :
   - la largeur de route (méthode OBB : petit côté du rectangle orienté minimal
     du polygone de rue contenant le point ; NaN hors rue). La colonne conserve
     le nom `road_width_perp_m` pour compatibilité avec les scripts en aval.
@@ -79,8 +88,14 @@ from shapely.geometry import Point, LineString
 # ── Modèle de distance (réutilise overlay_annotations.py) ─────────────────────
 import sys as _sys
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-if _THIS_DIR not in _sys.path:
-    _sys.path.insert(0, _THIS_DIR)
+_ROOT_DIR = os.path.dirname(_THIS_DIR)
+# kalman_speed.py → speed/, local_slope.py → road_width_slope/,
+# overlay_annotations.py → overlay/ (qui importe speed.* / lanes.* depuis la racine)
+for _d in (_ROOT_DIR, _THIS_DIR, os.path.join(_ROOT_DIR, "speed"),
+           os.path.join(_ROOT_DIR, "road_width_slope"),
+           os.path.join(_ROOT_DIR, "overlay")):
+    if _d not in _sys.path:
+        _sys.path.insert(0, _d)
 try:
     # predict_distances(bboxes) -> distances longitudinales (m) ou None.
     # predict_lateral(bboxes)   -> décalages latéraux (m) ou None.
@@ -136,7 +151,7 @@ CODE_LABELS = {
     "VRU_GROUP_SIZE":    {"1": "Solo",  "2": "Pair",  "3": "Group (3+)", "9": "Unknown"},
     "VRU_GAIT":          {"1": "Standing", "2": "Walking", "3": "Running", "9": "Unknown"},
     "WEATHER":           {"1": "No adverse", "2": "Adverse", "9": "Unknown"},
-    "LIGHTING":          {"1": "Daylight",   "2": "Dawn/Dusk", "9": "Unknown"},
+    "LIGHTING":          {"1": "Daylight",   "2": "Dawn/Dusk", "3": "Dark+lit", "9": "Unknown"},
     "SURFACE_CONDITION": {"1": "Dry", "2": "Wet", "3": "Gravel", "4": "Uneven", "9": "Unknown"},
 }
 
@@ -238,28 +253,73 @@ TIME_SLOTS = [
     ("Evening",   18, 24),  # 18:00 – 23:59
 ]
 
-CODEBOOK_DIR         = '/Volumes/My Passport/NEWMOB/codebookescooter/'
-IMU_DIR              = '/Volumes/My Passport/NEWMOB/escooter/'
-ROAD_GPKG            = '/Volumes/My Passport/NEWMOB/road_with_slope.geojson'
+# ── Véhicules ────────────────────────────────────────────────────────────────
+# Les deux jeux sont traités par le même pipeline et sortent dans le même
+# fichier, distingués par la colonne `vehicle`.
+#   codebook : annotations (debug_encounters, autodetect, obstacles…)
+#   imu      : *_corrected_with_offset_gpsfixed.csv
+#   road     : True si road_with_slope.geojson couvre les trajets. L'ebike roule
+#              hors de ce réseau de rues piétonnes → largeur de route, type
+#              d'environnement et pente par polygone à NaN (la pente locale
+#              LiDAR et turn_label, issus du GPS seul, restent calculés).
+#   participants_vehicle : valeur de la colonne `vehicle` de l'Excel
+#              participants (TE = trottinette, VAE = vélo à assistance).
+#   rater    : si renseigné, SEUL ce rater est lu (rencontres, détections,
+#              obstacles, contexte de session), sans repli sur l'autre.
+#              None = règle par défaut (rater2 > rater1).
+VEHICLES = {
+    "escooter": {
+        "codebook": '/Volumes/My Passport/NEWMOB/annotation/codebookescooter/',
+        "imu":      '/Volumes/My Passport/NEWMOB/IMU/escooter/',
+        "road":     True,
+        "participants_vehicle": "TE",
+        "rater":    None,
+    },
+    "ebike": {
+        "codebook": '/Volumes/My Passport/NEWMOB/annotation/codebookebike/',
+        "imu":      '/Volumes/My Passport/NEWMOB/IMU/ebike/',
+        "road":     False,
+        "participants_vehicle": "VAE",
+        "rater":    1,      # ebike : codages rater1 uniquement (choix du 2026-12-10)
+    },
+}
+
+# Choix des véhicules : `python build_clean_dataset.py --vehicle escooter`
+# (défaut : all). parse_known_args → reste utilisable depuis un notebook.
+import argparse as _argparse
+_ap = _argparse.ArgumentParser(add_help=False)
+_ap.add_argument("--vehicle", choices=["all", *VEHICLES], default="all")
+_VEHICLE_ARG = _ap.parse_known_args()[0].vehicle
+VEHICLES_TO_BUILD = list(VEHICLES) if _VEHICLE_ARG == "all" else [_VEHICLE_ARG]
+
+# Rétrocompatibilité (anciens imports) : dossiers e-scooter.
+CODEBOOK_DIR         = VEHICLES["escooter"]["codebook"]
+IMU_DIR              = VEHICLES["escooter"]["imu"]
+ROAD_GPKG            = '/Volumes/My Passport/NEWMOB/road_width_slope/road_with_slope.geojson'
 PARTICIPANTS_XLS     = '/Volumes/My Passport/NEWMOB/participants_NewMob_Electromob_VAE_TE.xlsx'
-OUTPUT_FILE          = '/Volumes/My Passport/NEWMOB/clean_dataset.csv'
-DETECTIONS_FILE      = '/Volumes/My Passport/NEWMOB/clean_dataset_vru_detections.csv'
-INTERSECTIONS_GPKG   = '/Volumes/My Passport/NEWMOB/intersections.gpkg'
+OUTPUT_FILE          = '/Volumes/My Passport/NEWMOB/clean_dataset/clean_dataset.csv'
+DETECTIONS_FILE      = '/Volumes/My Passport/NEWMOB/clean_dataset/clean_dataset_vru_detections.csv'
+INTERSECTIONS_GPKG   = '/Volumes/My Passport/NEWMOB/GIS/intersections.gpkg'
 
 
 # ═════════════════════════════════════════════════════════════════════════════
 # HELPERS — Sélection du fichier IMU
 # ═════════════════════════════════════════════════════════════════════════════
 
-def find_imu_candidates(prefix):
+def find_imu_candidates(prefix, imu_dir=None):
     """Fichiers IMU du trajet, en PRÉFÉRANT la variante GPS-recalée
     (*_corrected_with_offset_gpsfixed.csv : lag GPS estimé par clip déjà
     appliqué aux colonnes Lat/Long/VitGPS), puis *_corrected_with_offset.csv,
-    puis n'importe quel CSV du trajet."""
+    puis n'importe quel CSV du trajet. Les fichiers AppleDouble (._*) sont
+    écartés."""
+    imu_dir = imu_dir or IMU_DIR
+    def _g(pat):
+        return sorted(p for p in glob.glob(os.path.join(imu_dir, pat))
+                      if not os.path.basename(p).startswith('._'))
     return (
-        glob.glob(os.path.join(IMU_DIR, f'{prefix}*corrected_with_offset_gpsfixed*.csv'))
-        or glob.glob(os.path.join(IMU_DIR, f'{prefix}*corrected_with_offset*.csv'))
-        or glob.glob(os.path.join(IMU_DIR, f'{prefix}*.csv'))
+        _g(f'{prefix}*corrected_with_offset_gpsfixed*.csv')
+        or _g(f'{prefix}*corrected_with_offset*.csv')
+        or _g(f'{prefix}*.csv')
     )
 
 
@@ -274,6 +334,7 @@ def find_imu_candidates(prefix):
 # sous-estime ~20 %). N'utilise que Lat/Long.
 # ═════════════════════════════════════════════════════════════════════════════
 import kalman_speed
+import local_slope   # pente locale par point GPS (LiDAR HD, cf. local_slope.py)
 
 
 def kalman_gps_speeds(imu, sigma_a=1.5, r=9.0, fix_hz=KALMAN_FIX_HZ):
@@ -430,19 +491,45 @@ SESSION_CONTEXT_COLS = [
     "ZONE_TYPE", "VISUAL_SEGREGATION", "RIDING_COMPANION",
 ]
 
-def load_session_context(prefix: str, codebook_dir: str) -> dict:
+def rater_of(path):
+    """Numéro de rater d'un fichier codebook (`_rater<N>_`), None sinon."""
+    m = re.search(r'_rater(\d+)_', os.path.basename(path or ''))
+    return int(m.group(1)) if m else None
+
+
+def forced_rater(codebook_dir):
+    """Rater imposé pour ce dossier codebook (clé `rater` de VEHICLES), sinon None."""
+    norm = os.path.normpath(codebook_dir or '')
+    for v in VEHICLES.values():
+        if os.path.normpath(v["codebook"]) == norm:
+            return v.get("rater")
+    return None
+
+
+def prefer_rater(paths, rater):
+    """Trie `paths` en mettant d'abord ceux du rater `rater` (ordre stable)."""
+    return sorted(paths, key=lambda p: (0 if rater is not None and rater_of(p) == rater else 1, p))
+
+
+def load_session_context(prefix: str, codebook_dir: str, rater: int = None) -> dict:
     """Charge les attributs de session (météo, éclairage, surface…) depuis le
     fichier encounters normal (pas debug). Retourne un dict col -> label string.
 
     Itère sur tous les raters disponibles pour le prefix et prend la première
-    valeur non-vide pour chaque colonne (certains raters laissent ces champs vides).
+    valeur non-vide pour chaque colonne (certains raters laissent ces champs vides),
+    en commençant par `rater` (celui dont on lit les rencontres) pour ne pas
+    mélanger le contexte d'un rater avec les rencontres d'un autre.
     """
-    candidates = sorted([
+    candidates = prefer_rater([
         p for p in glob.glob(os.path.join(codebook_dir, f'{prefix}*_encounters*.csv'))
         if 'debug_encounters' not in os.path.basename(p).lower()
         and 'obstacle_zones'  not in os.path.basename(p).lower()
+        and 'obstacle_points' not in os.path.basename(p).lower()
         and not os.path.basename(p).startswith('.')
-    ])
+    ], rater)
+    _forced = forced_rater(codebook_dir)
+    if _forced is not None:
+        candidates = [p for p in candidates if rater_of(p) == _forced]
     if not candidates:
         return {}
 
@@ -474,11 +561,10 @@ def load_codebook_annotated(prefix: str, codebook_dir: str):
     Charge le fichier debug_encounters annoté pour un préfixe donné.
     Garde uniquement CONFIRM == 1.
     """
-    candidates = glob.glob(os.path.join(codebook_dir, f'{prefix}*_encounters_debug_encounters*.csv'))
-    if not candidates:
+    path = find_enc_csv_path(prefix, codebook_dir)   # même choix de rater partout
+    if path is None:
         return None
-    # Préférer rater2 sur rater1 si les deux sont disponibles
-    candidates = sorted(candidates, key=lambda p: (0 if re.search(r'rater2', p, re.IGNORECASE) else 1))
+    candidates = [path]
     try:
         with open(candidates[0]) as _f:
             _first = _f.readline()
@@ -500,26 +586,66 @@ def load_codebook_annotated(prefix: str, codebook_dir: str):
 #           Réplique la logique de overlay_annotations.py
 # ═════════════════════════════════════════════════════════════════════════════
 
+def n_confirmed(path):
+    """Nombre de rencontres CONFIRM == 1 d'un debug_encounters (0 si illisible)."""
+    try:
+        with open(path) as _f:
+            _first = _f.readline()
+        sep = ';' if _first.count(';') > _first.count(',') else ','
+        df = pd.read_csv(path, sep=sep)
+        df.columns = df.columns.str.strip()
+        if "CONFIRM" not in df.columns:
+            return len(df)
+        return int((pd.to_numeric(df["CONFIRM"], errors="coerce") == 1).sum())
+    except Exception:
+        return 0
+
+
 def find_enc_csv_path(prefix: str, codebook_dir: str):
-    """Chemin du debug_encounters préférentiel (rater2 > rater1)."""
-    candidates = glob.glob(
-        os.path.join(codebook_dir, f'{prefix}*_encounters_debug_encounters*.csv')
-    )
+    """Chemin du debug_encounters retenu pour le trajet : rater2 > rater1, sauf si
+    le rater2 n'a aucune rencontre confirmée alors qu'un autre rater en a (codage
+    inachevé, ex. ebike 323v 12_52_08) : on prend alors celui-là."""
+    candidates = [
+        p for p in glob.glob(os.path.join(codebook_dir, f'{prefix}*_encounters_debug_encounters*.csv'))
+        if not os.path.basename(p).startswith('._') and not is_duplicate(p)
+    ]
+    _forced = forced_rater(codebook_dir)
+    if _forced is not None:
+        candidates = [p for p in candidates if rater_of(p) == _forced]
     if not candidates:
         return None
     candidates = sorted(
         candidates,
-        key=lambda p: (0 if re.search(r'rater2', p, re.IGNORECASE) else 1),
+        key=lambda p: (0 if re.search(r'rater2', p, re.IGNORECASE) else 1, p),
     )
+    if n_confirmed(candidates[0]) == 0:
+        for alt in candidates[1:]:
+            if n_confirmed(alt) > 0:
+                print(f"   ↪  {os.path.basename(candidates[0])} : 0 rencontre confirmée"
+                      f" → rater {rater_of(alt)} retenu")
+                return alt
     return candidates[0]
 
 
-def find_autodet_csv_path(prefix: str, codebook_dir: str):
-    """Chemin du fichier _debug_autodetect.csv (per-frame bbox)."""
-    candidates = glob.glob(
-        os.path.join(codebook_dir, f'{prefix}*_debug_autodetect.csv')
-    )
-    return candidates[0] if candidates else None
+def find_autodet_csv_path(prefix: str, codebook_dir: str, enc_csv_path: str = None):
+    """Chemin du fichier _debug_autodetect.csv (per-frame bbox).
+
+    Prend celui du même rater que `enc_csv_path` (<clip>_rater<N>_debug_autodetect.csv,
+    ex. rater1 ebike sur ses propres détections) ; sinon le fichier commun
+    <clip>_debug_autodetect.csv. Les TRACK_ID n'ont de sens qu'avec le bon fichier."""
+    candidates = [
+        p for p in glob.glob(os.path.join(codebook_dir, f'{prefix}*_debug_autodetect.csv'))
+        if not os.path.basename(p).startswith('._')
+    ]
+    if not candidates:
+        return None
+    m = re.search(r'_rater(\d+)_', os.path.basename(enc_csv_path or ''))
+    if m:
+        own = [p for p in candidates if f'_rater{m.group(1)}_debug_autodetect' in os.path.basename(p)]
+        if own:
+            return own[0]
+    shared = [p for p in candidates if not re.search(r'_rater\d+_debug_autodetect', os.path.basename(p))]
+    return (shared or candidates)[0]
 
 
 def _normalize_tid(x):
@@ -1235,6 +1361,12 @@ for c in participants.columns:
 participants = participants.rename(columns=col_rename)
 participants["device_key"] = participants["device"].astype(str).str.strip().str.lower()
 participants["vague_key"]  = participants["vague"].astype(str).str.strip().str.lower()
+participants["vehicle_key"] = participants["vehicle"].astype(str).str.strip().str.upper()
+for _veh in VEHICLES_TO_BUILD:
+    _pv = VEHICLES[_veh]["participants_vehicle"]
+    if not (participants["vehicle_key"] == _pv).any():
+        print(f"  ⚠  Aucun participant {_pv} dans l'Excel → infos rider (genre, âge…) "
+              f"vides pour {_veh}")
 
 print(f"  {len(participants)} participants chargés")
 print(f"  Colonnes : {list(participants.columns)}")
@@ -1245,7 +1377,11 @@ if {"device", "vague", "device_key", "vague_key"}.issubset(participants.columns)
     print()
 
 
-def device_from_prefix(prefix):
+def device_from_prefix(prefix, vehicle="escooter"):
+    """Identifiant d'engin tel que noté dans l'Excel participants : '314t',
+    '323v', et '372t(v)' → '372t' (le VAE 372t de la vague 3 est noté ainsi
+    dans l'Excel). Le type de véhicule (TE/VAE) fait partie de la clé de
+    jointure, donc un même numéro TE/VAE n'est pas confondu."""
     raw = prefix.split("_")[0]
     cleaned = re.sub(r'\(.*?\)', '', raw).strip().lower()
     if cleaned.endswith('t'):
@@ -1445,8 +1581,6 @@ def compute_turn_labels(
     return labels
 
 
-all_enc_files = glob.glob(os.path.join(CODEBOOK_DIR, '*_encounters_debug_encounters*.csv'))
-
 def extract_prefix(filepath):
     fname = os.path.basename(filepath)
     fname = re.sub(r'\.csv$', '', fname, flags=re.IGNORECASE)
@@ -1462,30 +1596,37 @@ def extract_prefix(filepath):
 def is_duplicate(filepath):
     return bool(re.search(r'_encounters_debug_encounters\s+\d+', os.path.basename(filepath), flags=re.IGNORECASE))
 
-encounter_files = [f for f in all_enc_files if not is_duplicate(f)]
-duplicates      = [f for f in all_enc_files if is_duplicate(f)]
-
-print(f"Fichiers debug_encounters  : {len(all_enc_files)}")
-print(f"  dont doublons ignorés    : {len(duplicates)}")
-print(f"  dont trajets uniques     : {len(encounter_files)}\n")
+# (vehicle, chemin debug_encounters) pour chaque véhicule à construire
+encounter_files = []
+for _veh in VEHICLES_TO_BUILD:
+    _all = [p for p in glob.glob(os.path.join(VEHICLES[_veh]["codebook"],
+                                              '*_encounters_debug_encounters*.csv'))
+            if not os.path.basename(p).startswith('._')]
+    _uniq = [p for p in _all if not is_duplicate(p)]
+    print(f"[{_veh}] fichiers debug_encounters : {len(_all)}"
+          f"  (doublons ignorés : {len(_all) - len(_uniq)},"
+          f" trajets : {len({extract_prefix(p) for p in _uniq})})")
+    encounter_files += [(_veh, p) for p in sorted(_uniq)]
+print()
 
 
 all_gps = []
-source_meta = {}          # prefix → infos de source
+source_meta = {}          # prefix → infos de source (dont vehicle)
 encounter_summary_map = {}  # prefix → résumé events
 seen_prefixes = set()
 
-for enc_path in sorted(encounter_files):
+for vehicle, enc_path in encounter_files:
     prefix = extract_prefix(enc_path)
     if prefix in seen_prefixes:
-        print(f"⚠ Prefix déjà traité, ignoré : {prefix}")
-        continue
+        continue                      # même trajet, autre rater
     seen_prefixes.add(prefix)
+    codebook_dir = VEHICLES[vehicle]["codebook"]
+    imu_dir      = VEHICLES[vehicle]["imu"]
 
-    imu_candidates = find_imu_candidates(prefix)
+    imu_candidates = find_imu_candidates(prefix, imu_dir)
     if not imu_candidates:
         print(f"⚠ Aucun IMU trouvé pour prefix = {prefix}")
-        print(f"   Recherché : {os.path.join(IMU_DIR, f'{prefix}*_corrected_with_offset_gpsfixed.csv')} (et variantes)")
+        print(f"   Recherché : {os.path.join(imu_dir, f'{prefix}*_corrected_with_offset_gpsfixed.csv')} (et variantes)")
         continue
 
     try:
@@ -1506,7 +1647,7 @@ for enc_path in sorted(encounter_files):
         lat_mean   = imu_gps["Lat"].mean()
         lon_mean   = imu_gps["Long"].mean()
         vague_key  = vague_from_coords(lat_mean, lon_mean)
-        device_key = device_from_prefix(prefix)
+        device_key = device_from_prefix(prefix, vehicle)
 
         ts = extract_timestamp_from_imu(imu)
         ts_source = "IMU column"
@@ -1517,24 +1658,25 @@ for enc_path in sorted(encounter_files):
         temporal_feats = build_temporal_features(ts)
 
         source_meta[prefix] = {
+            "vehicle":    vehicle,
             "vague_key":  vague_key,
             "device_key": device_key,
             **temporal_feats,
         }
 
         # Résumé encounter par trajet
-        df_codebook_tmp = load_codebook_annotated(prefix, CODEBOOK_DIR)
+        df_codebook_tmp = load_codebook_annotated(prefix, codebook_dir)
         encounter_summary_map[prefix] = compute_encounter_summary_from_codebook(df_codebook_tmp)
 
         ts_str = str(ts) if ts is not None else "N/A"
-        print(f"  {prefix[-30:]:30s}  ville={closest_city(lat_mean, lon_mean):10s}  "
+        print(f"  [{vehicle:8s}] {prefix[-30:]:30s}  ville={closest_city(lat_mean, lon_mean):10s}  "
               f"vague={vague_key}  ts={ts_str} [{ts_source}]")
 
     except Exception as e:
         print(f"  ⚠  GPS non chargé pour {prefix} : {e}")
 
 if not all_gps:
-    raise ValueError("Aucun fichier GPS valide — vérifier IMU_DIR.")
+    raise ValueError("Aucun fichier GPS valide — vérifier les dossiers imu de VEHICLES.")
 
 gps_all = pd.concat(all_gps, ignore_index=True)
 
@@ -1550,13 +1692,17 @@ road_width_records = []
 for src, group in gdf.groupby("source"):
     group = group.sort_values("frame").reset_index(drop=True)
     widths = []
-    print(f"  Calcul largeur : {src[-40:]}  ({len(group)} points)")
+    has_road = VEHICLES[source_meta[src]["vehicle"]]["road"]
+    print(f"  {'Calcul largeur' if has_road else 'Sans réseau road'} : "
+          f"{src[-40:]}  ({len(group)} points)")
 
     env_types          = []
     slope_signed_pcts  = []   # pente signée selon le sens du trajet (%)
     slope_max_pcts     = []   # pente max du polygone (% — absolue, sans signe)
     elev_means         = []   # altitude moyenne du polygone (m)
-    for i in range(len(group)):
+    # Véhicule hors réseau road_with_slope (ebike) : pas de rattachement aux
+    # polygones → largeur, type d'environnement et pentes par polygone à NaN.
+    for i in (range(len(group)) if has_road else ()):
         point          = group.geometry.iloc[i]
         polygon, attrs = find_polygon_for_point(point, road_m, sindex)
         env_types.append(attrs["env_type"])
@@ -1588,6 +1734,9 @@ for src, group in gdf.groupby("source"):
             slope_signed_pcts.append(np.nan)
 
     group = group.copy()
+    if not has_road:
+        widths = slope_signed_pcts = slope_max_pcts = elev_means = [np.nan] * len(group)
+        env_types = [np.nan] * len(group)
     group["road_width_perp_m"] = widths
     group["road_width_perp_m"] = group["road_width_perp_m"].interpolate(
         method="linear", limit_direction="both"
@@ -1599,6 +1748,18 @@ for src, group in gdf.groupby("source"):
     group["slope_signed_pct"] = group["slope_signed_pct"].interpolate(
         method="linear", limit_direction="both"
     )
+    # Pente LOCALE (plan LiDAR HD dans 8 m autour de chaque point, cf.
+    # local_slope.py) : varie le long de la rue, contrairement à la pente
+    # par polygone ci-dessus. Calcul à 1 Hz puis interpolation par frame.
+    # (Téléchargement IGN au premier passage sur une zone, puis cache.)
+    try:
+        group["slope_local_pct"], n_ok, n_na = local_slope.local_slope_for_track(
+            group.geometry.x.to_numpy(), group.geometry.y.to_numpy(),
+            group["frame"].to_numpy(), fps=VIDEO_FPS)
+        print(f"     Pente locale : {n_ok} s valides, {n_na} s indéfinies/écartées")
+    except Exception as _e:
+        group["slope_local_pct"] = np.nan
+        print(f"     ❌ Pente locale NON calculée ({type(_e).__name__}: {_e}) → NaN")
 
     # Label de virage à partir du GPS (cf. compute_turn_labels) : on n'exclut
     # plus les virages, on les étiquette before/after left/right turn.
@@ -1611,7 +1772,7 @@ for src, group in gdf.groupby("source"):
 
     cols_keep_iter = ["frame", "road_width_perp_m", "environment_type",
                       "slope_signed_pct", "slope_pct_max", "elev_mean_m",
-                      "turn_label"]
+                      "slope_local_pct", "turn_label"]
     for _, row in group[cols_keep_iter].iterrows():
         road_width_records.append({
             "source":            src,
@@ -1621,6 +1782,7 @@ for src, group in gdf.groupby("source"):
             "slope_signed_pct":  row["slope_signed_pct"],
             "slope_pct_max":     row["slope_pct_max"],
             "elev_mean_m":       row["elev_mean_m"],
+            "slope_local_pct":   row["slope_local_pct"],
             "turn_label":        row["turn_label"],
         })
 
@@ -1628,7 +1790,8 @@ road_width_df = pd.DataFrame(road_width_records)
 road_width_df["frame"] = road_width_df["frame_imu_raw"] - GPS_OFFSET_FRAMES
 road_width_df = road_width_df[[
     "source", "frame", "road_width_perp_m", "environment_type",
-    "slope_signed_pct", "slope_pct_max", "elev_mean_m", "turn_label",
+    "slope_signed_pct", "slope_pct_max", "elev_mean_m", "slope_local_pct",
+    "turn_label",
 ]]
 
 print(f"\n  ✔  road_width_df : {len(road_width_df)} lignes\n")
@@ -1719,33 +1882,43 @@ print(f"Intersections : {len(INTER_GDF)} polygones chargés depuis "
 
 
 all_rows = []
+SOURCES_SANS_AGE = set()     # trajets sans VRU_AGE_GROUP codé → comptages d'âge à NaN
 all_detections = []          # bbox-level (une ligne par détection confirmée)
 seen_prefixes = set()
-for enc_path in sorted(encounter_files):
+for vehicle, enc_path in encounter_files:
     prefix = extract_prefix(enc_path)
     if prefix in seen_prefixes:
-        print(f"⚠ Prefix déjà traité, ignoré : {prefix}")
-        continue
+        continue                      # même trajet, autre rater
     seen_prefixes.add(prefix)
+    codebook_dir = VEHICLES[vehicle]["codebook"]
 
-    imu_candidates = find_imu_candidates(prefix)
+    imu_candidates = find_imu_candidates(prefix, VEHICLES[vehicle]["imu"])
     if not imu_candidates:
         print(f"⚠  [{prefix}] Pas de fichier IMU — trajet ignoré")
         continue
 
     imu_path = imu_candidates[0]
 
-    obs_candidates     = glob.glob(os.path.join(CODEBOOK_DIR, f'{prefix}*obstacle_zones*.csv'))
-    df_obstacles       = pd.read_csv(obs_candidates[0]) if obs_candidates else None
-    obs_intervals      = load_obstacle_intervals(df_obstacles)
-
     # Détections autodetect + filtrage par encounters confirmés (cf. overlay_annotations.py)
-    enc_csv_path     = find_enc_csv_path(prefix, CODEBOOK_DIR)
-    autodet_csv_path = find_autodet_csv_path(prefix, CODEBOOK_DIR)
+    # Rencontres, autodetect, obstacles et contexte viennent du MÊME rater
+    # (rater2 > rater1, cf. find_enc_csv_path).
+    enc_csv_path     = find_enc_csv_path(prefix, codebook_dir)
+    enc_rater        = rater_of(enc_csv_path)
+    autodet_csv_path = find_autodet_csv_path(prefix, codebook_dir, enc_csv_path)
     enc_meta_full    = load_enc_meta_full(enc_csv_path) if enc_csv_path else {}
     det_df           = load_vrus_with_distance(autodet_csv_path, enc_meta_full)
 
-    print(f"\n▶  {prefix}")
+    # Zones d'obstacles du rater retenu uniquement (pas de fichier = aucune zone
+    # marquée par ce rater ; on ne reprend pas celles de l'autre rater).
+    obs_candidates     = sorted(
+        p for p in glob.glob(os.path.join(codebook_dir, f'{prefix}*obstacle_zones*.csv'))
+        if not os.path.basename(p).startswith('._')
+        and (enc_rater is None or rater_of(p) in (enc_rater, None)))
+    df_obstacles       = pd.read_csv(obs_candidates[0]) if obs_candidates else None
+    obs_intervals      = load_obstacle_intervals(df_obstacles)
+
+    print(f"\n▶  [{vehicle}] {prefix}")
+    print(f"   Rater         : {enc_rater}")
     print(f"   IMU           : {os.path.basename(imu_path)}")
     print(f"   Obstacles     : {os.path.basename(obs_candidates[0]) if obs_candidates else 'aucun'}")
     print(f"   Autodetect    : {os.path.basename(autodet_csv_path) if autodet_csv_path else 'aucun'}")
@@ -1754,8 +1927,12 @@ for enc_path in sorted(encounter_files):
 
     # df_codebook : utilisé pour load_session_context, déjà via load_codebook_annotated
     # ci-dessous. On garde l'appel pour le log "Codebook  : … lignes confirmées".
-    df_codebook    = load_codebook_annotated(prefix, CODEBOOK_DIR)
-    session_ctx    = load_session_context(prefix, CODEBOOK_DIR)
+    df_codebook    = load_codebook_annotated(prefix, codebook_dir)
+    session_ctx    = load_session_context(prefix, codebook_dir, enc_rater)
+    # Âge codé dans ce clip ? (ex. rater1 ebike : VRU_AGE_GROUP jamais codé)
+    if (df_codebook is None or "VRU_AGE_GROUP" not in df_codebook.columns
+            or pd.to_numeric(df_codebook["VRU_AGE_GROUP"], errors="coerce").notna().sum() == 0):
+        SOURCES_SANS_AGE.add(prefix)
 
     try:
         imu = pd.read_csv(imu_path)
@@ -1883,6 +2060,7 @@ for enc_path in sorted(encounter_files):
         if not det_df.empty:
             det_df = det_df.copy()
             det_df.insert(0, "source", prefix)
+            det_df.insert(1, "vehicle", vehicle)
             all_detections.append(det_df)
 
         # Forcer NaN sur la dernière frame restante par source (pas de t+1 garanti
@@ -1909,9 +2087,10 @@ for enc_path in sorted(encounter_files):
         frame_df = frame_df.merge(steer_df, on="frame", how="left")
 
         frame_df.insert(0, "source", prefix)
+        frame_df.insert(1, "vehicle", vehicle)
 
         keep = [
-    "source", "frame",
+    "source", "vehicle", "frame",
     "speed_kmh", "speed_kmh_t1",
     # Kalman GPS position (cf. speed/§2) : _filt = passe avant seule (causale),
     # _rts = lissée RTS (réf. compteur, non causale). speed_kmh_kalman[_t1] est
@@ -1972,6 +2151,7 @@ for enc_path in sorted(encounter_files):
     "slope_signed_pct",     # signé : positif = montée dans le sens du trajet
     "slope_pct_max",        # magnitude de pente du polygone (toujours >= 0)
     "elev_mean_m",
+    "slope_local_pct",      # pente LOCALE signée (LiDAR HD, 8 m autour du point)
 ]
         
         frame_df = frame_df[[c for c in keep if c in frame_df.columns]].copy()
@@ -2004,18 +2184,25 @@ else:
     if "turn_label" in dataset.columns:
         dataset["turn_label"] = dataset["turn_label"].fillna("none")
 
-    n_missing_rw = dataset["road_width_perp_m"].isna().sum()
+    # Seuls les véhicules couverts par road_with_slope comptent ici (ebike = NaN
+    # par construction, le ffill/bfill par source les laisse NaN).
+    _road_veh = [v for v in VEHICLES if VEHICLES[v]["road"]]
+    n_missing_rw = dataset.loc[dataset["vehicle"].isin(_road_veh), "road_width_perp_m"].isna().sum()
+    print(f"  Sans réseau road (largeur/environnement/pente polygone = NaN) : "
+          f"{int((~dataset['vehicle'].isin(_road_veh)).sum())} lignes "
+          f"({', '.join(v for v in VEHICLES if not VEHICLES[v]['road'])})")
     if n_missing_rw > 0:
         print(f"  ⚠  {n_missing_rw} lignes sans largeur de route — remplissage par valeur la plus proche (ffill/bfill)")
         dataset = dataset.sort_values(["source", "frame"])
         for col in ["road_width_perp_m", "environment_type",
-                    "slope_signed_pct", "slope_pct_max", "elev_mean_m"]:
+                    "slope_signed_pct", "slope_pct_max", "elev_mean_m",
+                    "slope_local_pct"]:
             if col in dataset.columns:
                 dataset[col] = (
                     dataset.groupby("source")[col]
                     .transform(lambda s: s.ffill().bfill())
                 )
-        n_still_missing = dataset["road_width_perp_m"].isna().sum()
+        n_still_missing = dataset.loc[dataset["vehicle"].isin(_road_veh), "road_width_perp_m"].isna().sum()
         if n_still_missing > 0:
             print(f"  ⚠  {n_still_missing} lignes encore NaN (source entièrement sans GPS)")
 
@@ -2033,42 +2220,48 @@ else:
             "source":        src,
             "_device_key":   m["device_key"],
             "_vague_key":    m["vague_key"],
+            "_vehicle_key":  VEHICLES[m["vehicle"]]["participants_vehicle"],
             **{c: m.get(c) for c in temporal_cols},
         }
         for src, m in source_meta.items()
     ])
     dataset = dataset.merge(source_meta_df, on="source", how="left")
 
+    # Jointure participants sur (engin, vague, type de véhicule) : un même
+    # numéro peut exister en trottinette (TE) et en vélo (VAE).
     rider_cols_available = [c for c in
-        ["device_key", "vague_key", "genre", "age", "experience", "nb_trajets", "distance_km"]
+        ["device_key", "vague_key", "vehicle_key", "genre", "age", "experience",
+         "nb_trajets", "distance_km"]
         if c in participants.columns]
 
     participants_sub = participants[rider_cols_available].drop_duplicates(
-        subset=["device_key", "vague_key"]
+        subset=["device_key", "vague_key", "vehicle_key"]
     )
 
     print("  Clés source extraites :")
-    unique_keys = dataset[["_device_key", "_vague_key"]].drop_duplicates()
+    unique_keys = dataset[["_device_key", "_vague_key", "_vehicle_key"]].drop_duplicates()
     for _, row in unique_keys.iterrows():
-        dk, vk = row["_device_key"], row["_vague_key"]
+        dk, vk, hk = row["_device_key"], row["_vague_key"], row["_vehicle_key"]
         match = participants_sub[
             (participants_sub["device_key"] == dk) &
-            (participants_sub["vague_key"] == vk)
+            (participants_sub["vague_key"] == vk) &
+            (participants_sub["vehicle_key"] == hk)
         ]
         status = f"✔  {len(match)} correspondance(s)" if len(match) > 0 else "⚠  AUCUNE correspondance"
-        print(f"    device={dk!r:15s}  vague={vk!r:8s}  →  {status}")
+        print(f"    {hk:3s} device={dk!r:15s}  vague={vk!r:8s}  →  {status}")
 
     dataset = dataset.merge(
         participants_sub.rename(columns={
-            "device_key": "_device_key",
-            "vague_key":  "_vague_key",
+            "device_key":  "_device_key",
+            "vague_key":   "_vague_key",
+            "vehicle_key": "_vehicle_key",
         }),
-        on=["_device_key", "_vague_key"],
+        on=["_device_key", "_vague_key", "_vehicle_key"],
         how="left",
     )
 
     dataset["rider_id"] = dataset["_device_key"] + "_" + dataset["_vague_key"]
-    dataset = dataset.drop(columns=["_device_key", "_vague_key"])
+    dataset = dataset.drop(columns=["_device_key", "_vague_key", "_vehicle_key"])
 
     # ── Vitesse max engin (débridage) — info manuelle par (engin, vague) ──────
     # 3 engins débridés dans le dataset ; tous les autres sont des engins
@@ -2078,6 +2271,7 @@ else:
         "332t_vague2": 55.0,
         "335t_vague2": 65.0,
     }
+    # Ebike (VAE) : assistance légalement coupée à 25 km/h → même valeur standard.
     STANDARD_MAX_SPEED_KMH = 25.0
     dataset["device_max_speed_kmh"] = (
         dataset["rider_id"].map(DEVICE_MAX_SPEED_KMH).fillna(STANDARD_MAX_SPEED_KMH)
@@ -2137,6 +2331,18 @@ else:
         if col in dataset.columns:
             print(f"  {col:35s} : {dataset[col].notna().sum()} lignes non nulles")
 
+    # Âge non codé (aucune rencontre confirmée avec VRU_AGE_GROUP) : les
+    # comptages n_elderly / n_children valent 0 par construction, ce qui se
+    # lirait « aucun senior / enfant ». On les met à NaN, ainsi que pct_age_*.
+    if SOURCES_SANS_AGE:
+        _age_cols = [c for c in dataset.columns
+                     if c.startswith(("n_elderly", "n_children", "pct_age_"))]
+        _m = dataset["source"].isin(SOURCES_SANS_AGE)
+        dataset[_age_cols] = dataset[_age_cols].astype(float)
+        dataset.loc[_m, _age_cols] = np.nan
+        print(f"\n  Âge non codé → {', '.join(_age_cols)} = NaN pour "
+              f"{len(SOURCES_SANS_AGE)} trajets ({int(_m.sum())} lignes)")
+
     # Tri logique
     sort_cols = ["source", "frame"]
     dataset = dataset.sort_values(sort_cols).reset_index(drop=True)
@@ -2164,6 +2370,7 @@ else:
 
     # ── Résumé par trajet ─────────────────────────────────────────────────
     agg_dict = dict(
+        vehicle                     = ("vehicle", "first"),
         n_lignes                    = ("frame", "count"),
         n_frames_uniq               = ("frame", "nunique"),
         speed_mean                  = ("speed_kmh", "mean"),
